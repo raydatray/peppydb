@@ -61,13 +61,10 @@ mod state;
 
 pub use block::Block;
 use slab::Slab;
-use state::{BlockHeader, BlockState, State};
+use state::{MAX_CLASS_BYTES, MAX_CLASSES, State};
 
 /// Bookkeeping bytes charged to every block on top of its size.
 pub const BLOCK_HEADER_BYTES: usize = 8;
-
-/// Maximum number of size classes (6-bit class index in the block header).
-const MAX_CLASSES: usize = 64;
 
 /// Minimum payload size: a freed block's payload holds two 8-byte links.
 const MIN_CLASS_BYTES: usize = 16;
@@ -84,10 +81,21 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Victim {
     /// The block's logical address.
-    pub addr: usize,
+    addr: usize,
     pub kind: Kind,
     /// The leaf the block was allocated for.
     pub owner: LeafId,
+}
+
+impl Victim {
+    fn new(addr: usize, kind: Kind, owner: LeafId) -> Self {
+        Self { addr, kind, owner }
+    }
+
+    /// The block's logical address in its circular buffer.
+    pub fn addr(&self) -> usize {
+        self.addr
+    }
 }
 
 /// The outcome of [`CircularBuffer::claim_victim`].
@@ -113,6 +121,14 @@ pub enum CircularBufferError {
     InvalidCapacity(&'static str),
     #[error("invalid size classes: {0}")]
     InvalidClasses(&'static str),
+    #[error("too many size classes: {0} exceeds {MAX_CLASSES}")]
+    TooManyClasses(usize),
+    #[error("size class {0} is below the {MIN_CLASS_BYTES}-byte minimum")]
+    ClassTooSmall(usize),
+    #[error("size class {0} exceeds the {MAX_CLASS_BYTES}-byte maximum")]
+    ClassTooLarge(usize),
+    #[error("size class {0} is not a multiple of {BLOCK_HEADER_BYTES} bytes")]
+    UnalignedClass(usize),
     #[error("second-chance percent {0} exceeds 100")]
     InvalidPercent(u32),
 }
@@ -166,40 +182,38 @@ impl CircularBuffer {
         let (Some(&smallest), Some(&largest)) = (classes.first(), classes.last()) else {
             return Err(CircularBufferError::InvalidClasses("no classes"));
         };
+
         if classes.len() > MAX_CLASSES {
-            return Err(CircularBufferError::InvalidClasses(
-                "more than 64 classes",
-            ));
+            return Err(CircularBufferError::TooManyClasses(classes.len()));
         }
+
         if smallest < MIN_CLASS_BYTES {
-            return Err(CircularBufferError::InvalidClasses(
-                "a class is below 16 bytes",
-            ));
+            return Err(CircularBufferError::ClassTooSmall(smallest));
         }
+
         if classes.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(CircularBufferError::InvalidClasses(
                 "classes are not strictly ascending",
             ));
         }
-        if classes
+
+        if let Some(&class) = classes
             .iter()
-            .any(|&class| !class.is_multiple_of(BLOCK_HEADER_BYTES))
+            .find(|&&class| !class.is_multiple_of(BLOCK_HEADER_BYTES))
         {
-            return Err(CircularBufferError::InvalidClasses(
-                "classes must be multiples of 8 bytes",
-            ));
+            return Err(CircularBufferError::UnalignedClass(class));
         }
-        let largest_span = largest.checked_add(BLOCK_HEADER_BYTES);
-        if largest_span.is_none_or(|span| span / BLOCK_HEADER_BYTES > usize::from(u16::MAX)) {
-            return Err(CircularBufferError::InvalidClasses(
-                "a class exceeds the maximum block span",
-            ));
+
+        if largest > MAX_CLASS_BYTES {
+            return Err(CircularBufferError::ClassTooLarge(largest));
         }
+
         if !capacity.is_power_of_two() {
             return Err(CircularBufferError::InvalidCapacity("not a power of two"));
         }
-        let minimum = largest_span.and_then(|span| span.checked_mul(2));
-        if minimum.is_none_or(|minimum| capacity < minimum) {
+
+        let minimum = (largest + BLOCK_HEADER_BYTES) * 2;
+        if capacity < minimum {
             return Err(CircularBufferError::InvalidCapacity(
                 "less than twice the largest class plus its header",
             ));
@@ -310,6 +324,8 @@ impl CircularBuffer {
     /// any other block becomes a hole for its class. The head then moves past
     /// every dead block at the front. A claimed block stays claimed until its
     /// evictor retires it.
+    ///
+    /// Modeled by `Free` in `spec/CircularBuffer.tla`.
     pub fn free(&self, block: Block) {
         assert!(
             self.slab.contains(block.ptr(), block.len()),
@@ -327,83 +343,45 @@ impl CircularBuffer {
             "block pointer does not match its logical address"
         );
 
-        let mut state = self.lock_state();
-        let header = state
-            .in_active_window(addr)
-            .then(|| state.read_header(&self.slab, addr))
-            .filter(|header| header.span() == block.span());
-        let (mut header, claimed) = match header {
-            Some(header) if header.state == BlockState::Live => (header, false),
-            Some(header) if header.state == BlockState::Evicting && !header.freed_while_claimed() => {
-                (header, true)
-            }
-            _ => panic!("block is not a live block of this circular buffer"),
-        };
-
         let class = self.class(block.len());
-        if claimed {
-            // The evictor's `retire` makes it dead.
-            header.set_freed_while_claimed(true);
-            state.write_header(&self.slab, addr, header);
-        } else if state.is_head(addr) || state.in_second_chance(addr, self.second_chance) {
-            header.state = BlockState::Tombstone;
-            state.write_header(&self.slab, addr, header);
-            state.metrics.tombstones += 1;
-        } else {
-            state.add_hole(&self.slab, addr, class);
-        }
-        state.outstanding -= 1;
-        state.metrics.frees += 1;
-        state.advance_head(&self.slab);
+        self.lock_state()
+            .free_block(&self.slab, addr, block.span(), class, self.second_chance);
     }
 
     /// Claim the oldest live block for eviction. Dead blocks at the head are
     /// passed first. The claimed block is never reused, and the head waits
     /// until it is retired or unclaimed.
+    ///
+    /// Modeled by `ClaimVictim` in `spec/CircularBuffer.tla`.
     pub fn claim_victim(&self) -> Claim {
         let mut state = self.lock_state();
         state.advance_head(&self.slab);
-        match state.claim_oldest(&self.slab) {
-            Ok((addr, header)) => Claim::Victim(Victim {
-                addr,
-                kind: header.kind(),
-                owner: header.owner().expect("live blocks have an owner"),
-            }),
-            Err(true) => Claim::Busy,
-            Err(false) => Claim::Empty,
-        }
+        state.claim_oldest(&self.slab)
     }
 
     /// Give a claim back without evicting. If the owner freed the block in
     /// the meantime, this retires it instead, so it cannot become a live
     /// block without a handle.
+    ///
+    /// Modeled by `Unclaim` in `spec/CircularBuffer.tla`.
     pub fn unclaim(&self, victim: Victim) {
-        let mut state = self.lock_state();
-        let mut header = claimed(&state, &self.slab, &victim);
-        if header.freed_while_claimed() {
-            retire_claimed(&mut state, &self.slab, victim.addr, header);
-        } else {
-            header.state = BlockState::Live;
-            state.write_header(&self.slab, victim.addr, header);
-        }
+        self.lock_state().unclaim(&self.slab, &victim);
     }
 
     /// Finish an eviction. The owner must have returned the block with
     /// `free` while it was claimed; this panics otherwise, because the head
     /// would pass bytes that a handle still covers.
+    ///
+    /// Modeled by `Retire` in `spec/CircularBuffer.tla`.
     pub fn retire(&self, victim: Victim) {
-        let mut state = self.lock_state();
-        let header = claimed(&state, &self.slab, &victim);
-        assert!(
-            header.freed_while_claimed(),
-            "retire requires the block to be freed first"
-        );
-        retire_claimed(&mut state, &self.slab, victim.addr, header);
+        self.lock_state().retire(&self.slab, &victim);
     }
 
     /// Whether the block at logical address `addr` is in the second-chance
     /// region. Reads the tail without the mutex, so the answer may be a few
     /// allocations stale, which only shifts which block gets a second chance.
+    ///
+    /// Modeled by `InSecondChance` in `spec/CircularBuffer.tla`.
     pub fn in_second_chance(&self, addr: usize) -> bool {
         self.tail.load(Ordering::Relaxed).saturating_sub(addr) >= self.second_chance
     }
@@ -438,6 +416,8 @@ impl CircularBuffer {
     }
 
     /// The slab offset of a logical address.
+    ///
+    /// Modeled by `Offset` in `spec/CircularBuffer.tla`.
     fn offset(&self, addr: usize) -> usize {
         addr & (self.capacity - 1)
     }
@@ -455,32 +435,6 @@ impl Drop for CircularBuffer {
             self.slab.leak();
         }
     }
-}
-
-/// Check that `victim` names a claimed block of this buffer, and return its
-/// header.
-fn claimed(state: &State, slab: &Slab, victim: &Victim) -> BlockHeader {
-    let header = state
-        .in_active_window(victim.addr)
-        .then(|| state.read_header(slab, victim.addr));
-    match header {
-        Some(header)
-            if header.state == BlockState::Evicting
-                && header.owner() == Some(victim.owner)
-                && header.kind() == victim.kind =>
-        {
-            header
-        }
-        _ => panic!("victim is not a claimed block of this circular buffer"),
-    }
-}
-
-/// Mark a claimed, freed block evicted and move the head past it if it can.
-fn retire_claimed(state: &mut State, slab: &Slab, addr: usize, mut header: BlockHeader) {
-    header.state = BlockState::Evicted;
-    state.write_header(slab, addr, header);
-    state.metrics.retired += 1;
-    state.advance_head(slab);
 }
 
 #[cfg(test)]
