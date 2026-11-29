@@ -256,7 +256,7 @@ impl Run {
         let owner = leaf(self.rng.below(1000) as u64);
         let expected = self.model.alloc(size, kind, owner);
         match self.buffer.alloc(size, kind, owner) {
-            Ok(mut block) => {
+            Some(mut block) => {
                 assert_eq!(Some(block.addr()), expected, "allocation address");
                 assert_eq!(block.as_ref().len(), size);
                 assert!(block.as_ref().iter().all(|&b| b == 0), "zeroed");
@@ -268,7 +268,7 @@ impl Run {
                     size,
                 });
             }
-            Err(CircularBufferFull) => assert_eq!(expected, None, "unexpected Full"),
+            None => assert_eq!(expected, None, "unexpected Full"),
         }
     }
 

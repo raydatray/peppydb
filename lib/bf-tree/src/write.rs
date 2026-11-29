@@ -185,7 +185,7 @@ impl Tree {
     /// leaf's full page, if a block fits without eviction.
     fn keep_merged(&self, leaf: &mut LeafWrite<'_>, scratch: &mut Scratch) {
         let n = self.config.leaf_capacity;
-        let Ok(mut block) = self.leaves.circular_buffer.alloc(n, Kind::Full, leaf.id()) else {
+        let Some(mut block) = self.leaves.circular_buffer.alloc(n, Kind::Full, leaf.id()) else {
             return;
         };
         block.as_mut().copy_from_slice(&scratch.page[..n]);

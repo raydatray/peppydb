@@ -330,7 +330,7 @@ impl LeafMap {
         leaf.put_mini(slot);
         match result {
             Ok(outcome) => Ok(Some(outcome)),
-            Err(BufferError::Full(_)) => Ok(None),
+            Err(BufferError::Full) => Ok(None),
             Err(BufferError::Page(error)) => Err(error.into()),
         }
     }
@@ -668,7 +668,7 @@ impl LeafMap {
                 let block = self
                     .circular_buffer
                     .alloc(class, bf_tree_circular_buffer::Kind::Mini, id)
-                    .map_err(|_| TreeError::InvalidConfig("circular buffer full"))?;
+                    .ok_or(TreeError::InvalidConfig("circular buffer full"))?;
                 Mini::new(block, id)
             }
         };

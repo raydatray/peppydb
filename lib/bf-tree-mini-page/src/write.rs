@@ -1,4 +1,4 @@
-use bf_tree_circular_buffer::{CircularBuffer, CircularBufferFull, Kind};
+use bf_tree_circular_buffer::{CircularBuffer, Kind};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{PageError, RecordState};
 
@@ -23,8 +23,8 @@ pub enum WriteOutcome {
 pub enum BufferError {
     /// The circular buffer has no room. The leaf's logical content is
     /// unchanged.
-    #[error(transparent)]
-    Full(#[from] CircularBufferFull),
+    #[error("circular buffer is full")]
+    Full,
     #[error(transparent)]
     Page(#[from] PageError),
 }
@@ -55,7 +55,9 @@ pub fn buffer(
 
     let fresh = slot.is_none();
     if fresh {
-        let block = circular_buffer.alloc(first_class, Kind::Mini, leaf)?;
+        let block = circular_buffer
+            .alloc(first_class, Kind::Mini, leaf)
+            .ok_or(BufferError::Full)?;
         *slot = Some(Mini::new(block, leaf));
     }
 
@@ -81,7 +83,9 @@ pub fn buffer(
                 };
                 // Allocate before taking the old mini-page out, so a full
                 // circular buffer leaves the slot intact.
-                let block = circular_buffer.alloc(next, Kind::Mini, leaf)?;
+                let block = circular_buffer
+                    .alloc(next, Kind::Mini, leaf)
+                    .ok_or(BufferError::Full)?;
                 let mut grown = Mini::new(block, leaf);
                 mini.copy_into(&mut grown, true);
                 let old = slot.replace(grown).expect("the slot held a mini-page");
