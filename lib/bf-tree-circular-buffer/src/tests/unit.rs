@@ -1,3 +1,7 @@
+//! Focused unit tests for behavior outside the randomized differential model:
+//! configuration validation, `has_room`, lock-free `in_second_chance`,
+//! `Block` layout/Send, drop-leak soundness, and panic guards.
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
@@ -66,95 +70,6 @@ fn configuration_errors() {
 }
 
 #[test]
-fn blocks_are_exact_charged_and_inside_the_slab() {
-    let buffer = CircularBuffer::new(1024, &[64, 128], 0).unwrap();
-    let a = buffer.alloc(64, Kind::Mini, leaf(1)).unwrap();
-    let b = buffer.alloc(128, Kind::Mini, leaf(2)).unwrap();
-
-    assert_eq!(a.as_ref().len(), 64);
-    assert_eq!(b.as_ref().len(), 128);
-    assert_eq!(buffer.used(), (H + 64) + (H + 128));
-    assert_eq!((a.addr(), b.addr()), (0, H + 64));
-    assert_eq!(offset(&buffer, &b), H + 64);
-    assert!(buffer.slab.contains(b.ptr(), b.len()));
-
-    buffer.free(a);
-    buffer.free(b);
-    assert_eq!(buffer.used(), 0);
-    assert_eq!(buffer.metrics().allocs, 2);
-    assert_eq!(buffer.metrics().frees, 2);
-}
-
-#[test]
-fn blocks_are_zeroed_on_every_lap() {
-    let buffer = CircularBuffer::new(512, &[120], 0).unwrap();
-    // Four 128-byte spans fill one lap, so 20 allocations cover five laps.
-    for round in 0..20u8 {
-        let mut block = buffer.alloc(120, Kind::Mini, leaf(1)).unwrap();
-        assert!(
-            block.as_ref().iter().all(|&byte| byte == 0),
-            "round {round}"
-        );
-        block.as_mut().fill(round | 0x80);
-        buffer.free(block);
-    }
-    assert_eq!(buffer.metrics().fillers, 0);
-}
-
-#[test]
-fn writes_stay_inside_their_block() {
-    let buffer = CircularBuffer::new(1024, &[64], 0).unwrap();
-    let mut blocks: Vec<_> = (0..4)
-        .map(|i| buffer.alloc(64, Kind::Mini, leaf(i)).unwrap())
-        .collect();
-    for (i, block) in blocks.iter_mut().enumerate() {
-        block.as_mut().fill(i as u8 + 1);
-    }
-    for (i, block) in blocks.iter().enumerate() {
-        assert!(block.as_ref().iter().all(|&byte| byte == i as u8 + 1));
-    }
-    blocks.into_iter().for_each(|block| buffer.free(block));
-}
-
-#[test]
-fn a_block_that_would_cross_the_end_follows_a_filler() {
-    let buffer = CircularBuffer::new(512, &[64, 192], 0).unwrap();
-    let a = buffer.alloc(192, Kind::Mini, leaf(1)).unwrap();
-    let b = buffer.alloc(192, Kind::Mini, leaf(2)).unwrap();
-    buffer.free(a);
-    buffer.free(b);
-    assert_eq!(buffer.used(), 0);
-
-    // The tail is at offset 400; 400 + 200 crosses 512, so a 112-byte filler
-    // covers the rest of the slab and the block starts at offset 0.
-    assert!(buffer.has_room(192));
-    let c = buffer.alloc(192, Kind::Mini, leaf(3)).unwrap();
-    assert_eq!(c.addr(), 512);
-    assert_eq!(offset(&buffer, &c), 0);
-    assert_eq!(buffer.used(), 112 + H + 192);
-    assert_eq!(buffer.metrics().fillers, 1);
-
-    // The filler is dead: freeing the block behind it empties the buffer.
-    buffer.free(c);
-    assert_eq!(buffer.used(), 0);
-}
-
-#[test]
-fn full_exactly_at_the_budget() {
-    let buffer = CircularBuffer::new(512, &[120], 0).unwrap();
-    let blocks: Vec<_> = (0..4)
-        .map(|i| buffer.alloc(120, Kind::Mini, leaf(i)).unwrap())
-        .collect();
-    assert_eq!(buffer.used(), buffer.capacity());
-    assert!(!buffer.has_room(120));
-    assert!(buffer.alloc(120, Kind::Mini, leaf(9)).is_none());
-    assert_eq!(buffer.metrics().allocs, 4);
-
-    blocks.into_iter().for_each(|block| buffer.free(block));
-    assert!(buffer.has_room(120));
-}
-
-#[test]
 fn has_room_counts_the_filler() {
     let buffer = CircularBuffer::new(512, &[72, 200], 0).unwrap();
     let small: Vec<_> = (0..3)
@@ -186,26 +101,29 @@ fn has_room_counts_the_filler() {
     buffer.free(large);
     buffer.free(c);
     assert_eq!(buffer.used(), 0);
+    assert!(!buffer.has_room(512));
+    assert!(!buffer.has_room(usize::MAX));
 }
 
 #[test]
-fn the_head_advances_over_every_following_dead_block() {
-    let buffer = CircularBuffer::new(1024, &[64], 0).unwrap();
-    let a = buffer.alloc(64, Kind::Mini, leaf(1)).unwrap();
-    let b = buffer.alloc(64, Kind::Mini, leaf(2)).unwrap();
-    let c = buffer.alloc(64, Kind::Mini, leaf(3)).unwrap();
+fn in_second_chance_follows_tail_and_percent() {
+    // 50 percent of 1024: blocks at least 512 bytes behind the tail.
+    let buffer = CircularBuffer::new(1024, &[120], 50).unwrap();
+    let blocks: Vec<_> = (0..6)
+        .map(|i| buffer.alloc(120, Kind::Mini, leaf(i)).unwrap())
+        .collect();
+    // Tail 768: block 1 (addr 128) is 640 behind; block 4 (addr 512) is 256 behind.
+    assert!(buffer.in_second_chance(blocks[1].addr()));
+    assert!(!buffer.in_second_chance(blocks[4].addr()));
+    blocks.into_iter().for_each(|block| buffer.free(block));
 
-    // `b` is behind the head: it becomes a hole, which makes no room yet.
-    buffer.free(b);
-    assert_eq!(buffer.used(), 3 * (H + 64));
-
-    // Freeing the head passes `a` (a tombstone) and the dead `b`.
-    buffer.free(a);
-    assert_eq!(buffer.used(), H + 64);
-    assert_eq!(buffer.metrics().tombstones, 1);
-
-    buffer.free(c);
-    assert_eq!(buffer.used(), 0);
+    // Percent 0 disables the region; percent 100 puts every block in it.
+    for (percent, expected) in [(0, false), (100, true)] {
+        let buffer = CircularBuffer::new(1024, &[64], percent).unwrap();
+        let block = buffer.alloc(64, Kind::Mini, leaf(1)).unwrap();
+        assert_eq!(buffer.in_second_chance(block.addr()), expected);
+        buffer.free(block);
+    }
 }
 
 #[test]
@@ -222,6 +140,31 @@ fn freeing_a_block_of_another_buffer_panics() {
     b.free(other);
     // The block went into the panicking call, so `a` keeps it outstanding.
     keep_alive(a);
+}
+
+#[test]
+fn retire_without_free_panics_and_changes_nothing() {
+    let buffer = CircularBuffer::new(1024, &[64], 0).unwrap();
+    let block = buffer.alloc(64, Kind::Mini, leaf(1)).unwrap();
+    let Claim::Victim(v) = buffer.claim_victim() else {
+        panic!("expected a victim");
+    };
+
+    let result = catch_unwind(AssertUnwindSafe(|| buffer.retire(v)));
+    assert!(result.is_err());
+
+    // The claim stands; the eviction can still finish properly.
+    assert_eq!(buffer.used(), H + 64);
+    buffer.free(block);
+    buffer.retire(v);
+    assert_eq!(buffer.used(), 0);
+}
+
+#[test]
+#[should_panic(expected = "is not a class")]
+fn a_size_that_is_not_a_class_panics() {
+    let buffer = CircularBuffer::new(1024, &[64, 128], 0).unwrap();
+    let _ = buffer.alloc(96, Kind::Mini, leaf(1));
 }
 
 #[test]
