@@ -186,7 +186,7 @@ the second allocation site. Under the leaf's X lock, it copies a mini-page
 whose block has aged into the second-chance region into a fresh block of
 the same size with `Mini::copy_into(fresh, true)`, then frees the old
 block. If the allocation fails, it keeps the old block; it never evicts.
-See [the second chance](bf-tree-circular-buffer.md#the-second-chance).
+See [eviction and second chance](bf-tree-circular-buffer.md#eviction-and-second-chance).
 
 ### Writes
 
@@ -240,7 +240,7 @@ flowchart TD
   A failure in the placement after a merge leaves the merge done; the
   retry buffers into whichever half now owns the key. No circular-buffer
   error reaches the caller. See
-  [the circular buffer design](bf-tree-circular-buffer.md#a-full-buffer).
+  [the circular buffer design](bf-tree-circular-buffer.md#eviction-and-second-chance).
 - **Relocation after the write.** After a record is buffered, the write
   calls `Tree::relocate` on the routed leaf under the same X lock. After a
   merge, that leaf has no block or a fresh one at the tail, so the call
