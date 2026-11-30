@@ -51,9 +51,8 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bf_tree_sync::{Mutex, MutexGuard};
-
 use bf_tree_node_id::LeafId;
+use bf_tree_sync::{Mutex, MutexGuard};
 
 mod block;
 mod slab;
@@ -108,11 +107,6 @@ pub enum Claim {
     /// The buffer holds no live block.
     Empty,
 }
-
-/// The circular buffer has no room for the allocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("circular buffer is full")]
-pub struct CircularBufferFull;
 
 /// A rejected circular-buffer configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -218,9 +212,11 @@ impl CircularBuffer {
                 "less than twice the largest class plus its header",
             ));
         }
+
         if capacity > isize::MAX as usize {
             return Err(CircularBufferError::InvalidCapacity("exceeds isize::MAX"));
         }
+
         if second_chance_percent > 100 {
             return Err(CircularBufferError::InvalidPercent(second_chance_percent));
         }
@@ -249,6 +245,7 @@ impl CircularBuffer {
             0 => usize::MAX,
             p => {
                 let share = capacity as u128 * u128::from(100 - p) / 100;
+
                 usize::try_from(share).expect("at most capacity")
             }
         };
@@ -263,18 +260,15 @@ impl CircularBuffer {
         })
     }
 
-    /// Allocate a zeroed block of exactly `size` bytes for `owner`. Panics if
-    /// `size` is not one of the classes.
+    /// Allocate a zeroed block of exactly `size` bytes for `owner`, or `None`
+    /// if the buffer has no room. Panics if `size` is not one of the classes.
     ///
     /// A hole of the same class outside the second-chance region is reused
     /// first, as upstream does; holes of larger classes are not used. Otherwise
     /// the block is placed at the tail.
-    pub fn alloc(
-        &self,
-        size: usize,
-        kind: Kind,
-        owner: LeafId,
-    ) -> Result<Block, CircularBufferFull> {
+    ///
+    /// Modeled by `Alloc` in `spec/CircularBuffer.tla`.
+    pub fn alloc(&self, size: usize, kind: Kind, owner: LeafId) -> Option<Block> {
         let class = self.class(size);
         let len = u32::try_from(size).expect("classes fit in u32");
         let owner_raw = u32::try_from(owner.raw())
@@ -293,15 +287,14 @@ impl CircularBuffer {
                         hole
                     }
                     None => {
-                        let bumped = state
-                            .bump(
-                                &self.slab,
-                                BLOCK_HEADER_BYTES + size,
-                                kind,
-                                class,
-                                owner_raw,
-                            )
-                            .ok_or(CircularBufferFull)?;
+                        let bumped = state.bump(
+                            &self.slab,
+                            BLOCK_HEADER_BYTES + size,
+                            kind,
+                            class,
+                            owner_raw,
+                        )?;
+
                         state.metrics.allocs += 1;
                         self.tail.store(state.tail, Ordering::Relaxed);
 
@@ -309,13 +302,15 @@ impl CircularBuffer {
                     }
                 };
             state.outstanding += 1;
+
             reserved
         };
 
         // Zero outside the mutex: the reservation made this the only handle.
         let mut block = Block::new(&self.slab, self.offset(addr), addr, len);
         block.as_mut().fill(0);
-        Ok(block)
+
+        Some(block)
     }
 
     /// Return a block. Panics if it does not belong to this buffer.
@@ -389,8 +384,14 @@ impl CircularBuffer {
     /// Whether a block of `size` bytes fits at the tail now, including a
     /// possible filler. Holes are not counted.
     pub fn has_room(&self, size: usize) -> bool {
-        self.lock_state()
-            .fits(self.capacity, BLOCK_HEADER_BYTES + size)
+        let Some(span) = size.checked_add(BLOCK_HEADER_BYTES) else {
+            return false;
+        };
+        if span > self.capacity {
+            return false;
+        }
+
+        self.lock_state().fits(self.capacity, span)
     }
 
     /// Bytes between head and tail, dead blocks included.

@@ -93,8 +93,8 @@ fn bench_circular_buffer_free() {
             if let Some(class) = class {
                 let block = loop {
                     match buffer.alloc(classes[class], Kind::Mini, leaf(owner as u64 + 1)) {
-                        Ok(block) => break block,
-                        Err(CircularBufferFull) => match buffer.claim_victim() {
+                        Some(block) => break block,
+                        None => match buffer.claim_victim() {
                             Claim::Victim(victim) => {
                                 let index = victim.owner.raw() as usize - 1;
                                 let (block, class) = held[index].take().expect("a live owner");

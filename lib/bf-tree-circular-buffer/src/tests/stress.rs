@@ -17,13 +17,13 @@ fn worker(buffer: &CircularBuffer, thread: u64, ops: usize, classes: &[usize]) {
             0..5 => {
                 let size = classes[rng.below(classes.len())];
                 match buffer.alloc(size, Kind::Mini, leaf(base + n)) {
-                    Ok(mut block) => {
+                    Some(mut block) => {
                         let pattern = (thread as u8).wrapping_mul(31).wrapping_add(n as u8) | 1;
                         assert!(block.as_ref().iter().all(|&b| b == 0));
                         block.as_mut().fill(pattern);
                         held.push((block, pattern));
                     }
-                    Err(CircularBufferFull) => make_room(buffer, base, &mut held),
+                    None => make_room(buffer, base, &mut held),
                 }
             }
             5..8 if !held.is_empty() => {
@@ -68,7 +68,7 @@ fn evict_one(buffer: &CircularBuffer, base: u64, held: &mut Vec<(Block, u8)>) {
     }
 }
 
-/// After `CircularBufferFull`: try an eviction, then free one of this
+/// After `alloc` returns `None`: try an eviction, then free one of this
 /// thread's blocks, so that every thread keeps making progress.
 fn make_room(buffer: &CircularBuffer, base: u64, held: &mut Vec<(Block, u8)>) {
     evict_one(buffer, base, held);
