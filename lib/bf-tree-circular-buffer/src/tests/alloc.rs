@@ -14,23 +14,28 @@ fn configuration_errors() {
         invalid(1024, &[], 0),
         CircularBufferError::InvalidClasses(_)
     ));
-    assert!(matches!(
+    assert_eq!(
         invalid(1024, &[0, 64], 0),
-        CircularBufferError::InvalidClasses(_)
-    ));
-    assert!(matches!(
+        CircularBufferError::ClassTooSmall(0)
+    );
+    assert_eq!(
         invalid(1024, &[8, 64], 0),
-        CircularBufferError::InvalidClasses(_)
-    ));
-    assert!(matches!(
+        CircularBufferError::ClassTooSmall(8)
+    );
+    assert_eq!(
         invalid(1024, &[20, 64], 0),
-        CircularBufferError::InvalidClasses(_)
-    ));
-    let too_many: Vec<usize> = (1..=65).map(|i| i * 16).collect();
-    assert!(matches!(
+        CircularBufferError::UnalignedClass(20)
+    );
+    let too_large = MAX_CLASS_BYTES + BLOCK_HEADER_BYTES;
+    assert_eq!(
+        invalid(1 << 21, &[64, too_large], 0),
+        CircularBufferError::ClassTooLarge(too_large)
+    );
+    let too_many: Vec<usize> = (1..=MAX_CLASSES + 1).map(|i| i * 16).collect();
+    assert_eq!(
         invalid(4096, &too_many, 0),
-        CircularBufferError::InvalidClasses(_)
-    ));
+        CircularBufferError::TooManyClasses(MAX_CLASSES + 1)
+    );
     assert!(matches!(
         invalid(1024, &[64, 64], 0),
         CircularBufferError::InvalidClasses(_)
