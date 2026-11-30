@@ -5,12 +5,10 @@ use bf_tree_node_id::LeafId;
 
 use super::*;
 
-mod alloc;
 mod bench;
-mod claims;
-mod holes;
 mod model;
 mod stress;
+mod unit;
 
 fn leaf(raw: u64) -> LeafId {
     LeafId::new(raw).unwrap()
@@ -28,14 +26,6 @@ fn keep_alive(value: impl Any + Send) {
 fn offset(buffer: &CircularBuffer, block: &Block) -> usize {
     let payload = block.ptr().as_ptr().addr() - buffer.slab.range(0, 0).as_ptr().addr();
     payload - BLOCK_HEADER_BYTES
-}
-
-/// The victim of a claim that must find one.
-fn victim(claim: Claim) -> Victim {
-    match claim {
-        Claim::Victim(victim) => victim,
-        other => panic!("expected a victim, got {other:?}"),
-    }
 }
 
 /// A small deterministic generator (SplitMix64), so tests need no
