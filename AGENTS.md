@@ -52,6 +52,15 @@ The user may also explicitly ask to skip planning.
 ### Design documents
 - Keep enduring architectural ideas in `docs/design/<topic>.md`, organized
   around components or concepts rather than individual stacks.
+- Describe the current design directly. Do not cite plan numbers, commit
+  history, or point-in-time benchmark runs; those belong in `docs/plans/`.
+- Keep design documents concise and scannable: prefer diagrams and tables over
+  long narrative prose.
+- Use `.excalidraw.svg` files (with embedded scenes) under
+  `docs/design/assets/` for memory and data-structure layouts, and core Mermaid
+  (`stateDiagram-v2`, `sequenceDiagram`, `flowchart`) for state machines and
+  flows. Avoid beta Mermaid types (`block-beta`, `packet-beta`) that do not
+  render across editors.
 - Capture component relationships, important invariants and guarantees,
   and the reasoning behind significant trade-offs.
 - Create or update a design document when work establishes or changes

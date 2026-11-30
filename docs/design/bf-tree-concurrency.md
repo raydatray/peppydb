@@ -684,7 +684,7 @@ check. A reader never waits for its own leaf's X lock, so readers of one
 leaf do not serialize. The only wait on the read path is the deferred
 eviction of a full-page victim, which locks that victim's owner while the
 reader holds nothing. See the
-[circular buffer design](bf-tree-circular-buffer.md#the-second-chance) and
+[circular buffer design](bf-tree-circular-buffer.md#eviction-and-second-chance) and
 the [caching design](bf-tree-caching.md#deferral).
 
 ## Misrouting guards
