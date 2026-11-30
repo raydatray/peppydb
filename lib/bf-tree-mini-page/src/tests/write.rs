@@ -1,4 +1,4 @@
-use bf_tree_circular_buffer::{CircularBuffer, CircularBufferFull, Kind};
+use bf_tree_circular_buffer::{CircularBuffer, Kind};
 use bf_tree_page::{PageError, RecordState};
 
 use super::*;
@@ -110,8 +110,7 @@ fn a_full_circular_buffer_leaves_records_and_capacity_unchanged() {
     let mut slot = None;
     buffer_record(&mut slot, &buffer, &classes, b"a", &[1; 7]);
     buffer_record(&mut slot, &buffer, &classes, b"b", &[1; 7]);
-    let filler: Vec<_> =
-        std::iter::from_fn(|| buffer.alloc(64, Kind::Mini, leaf(9)).ok()).collect();
+    let filler: Vec<_> = std::iter::from_fn(|| buffer.alloc(64, Kind::Mini, leaf(9))).collect();
 
     let result = super::buffer(
         &mut slot,
@@ -121,7 +120,7 @@ fn a_full_circular_buffer_leaves_records_and_capacity_unchanged() {
         b"c",
         RecordState::Insert(&[1; 7]),
     );
-    assert_eq!(result, Err(BufferError::Full(CircularBufferFull)));
+    assert_eq!(result, Err(BufferError::Full));
     assert_eq!(capacity(&slot), 64);
     let mini = slot.as_ref().unwrap();
     assert_eq!(mini.page().len(), 2);
@@ -137,7 +136,7 @@ fn a_full_circular_buffer_leaves_records_and_capacity_unchanged() {
         b"x",
         RecordState::Delete,
     );
-    assert_eq!(result, Err(BufferError::Full(CircularBufferFull)));
+    assert_eq!(result, Err(BufferError::Full));
     assert!(empty.is_none());
 
     filler.into_iter().for_each(|block| buffer.free(block));

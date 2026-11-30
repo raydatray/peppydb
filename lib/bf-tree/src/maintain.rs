@@ -194,7 +194,7 @@ impl Tree {
                 self.leaves.load_base(leaf, &mut scratch.page[..n])?;
             }
         }
-        let Ok(mut block) = buffer.alloc(n, Kind::Full, leaf.id()) else {
+        let Some(mut block) = buffer.alloc(n, Kind::Full, leaf.id()) else {
             return Ok(Promotion::NoRoom);
         };
         block.as_mut().copy_from_slice(&scratch.page[..n]);
@@ -275,12 +275,12 @@ impl Tree {
         if let Some((old, dirty)) = leaf.take_full() {
             let size = old.as_ref().len();
             match buffer.alloc(size, Kind::Full, leaf.id()) {
-                Ok(mut fresh) => {
+                Some(mut fresh) => {
                     fresh.as_mut().copy_from_slice(old.as_ref());
                     leaf.set_full(fresh, dirty);
                     buffer.free(old);
                 }
-                Err(_) => leaf.set_full(old, dirty),
+                None => leaf.set_full(old, dirty),
             }
             return;
         }
@@ -288,7 +288,7 @@ impl Tree {
             return;
         };
         let size = mini.block.as_ref().len();
-        let Ok(block) = buffer.alloc(size, Kind::Mini, leaf.id()) else {
+        let Some(block) = buffer.alloc(size, Kind::Mini, leaf.id()) else {
             leaf.put_mini(Some(mini));
             return;
         };

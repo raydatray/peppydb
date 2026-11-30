@@ -50,7 +50,9 @@ impl Block {
         let payload_offset = offset
             .checked_add(BLOCK_HEADER_BYTES)
             .expect("payload offset overflows");
+
         let ptr = slab.range(payload_offset, len as usize);
+
         Self { ptr, addr, len }
     }
 

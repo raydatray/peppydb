@@ -147,10 +147,7 @@ fn full_exactly_at_the_budget() {
         .collect();
     assert_eq!(buffer.used(), buffer.capacity());
     assert!(!buffer.has_room(120));
-    assert_eq!(
-        buffer.alloc(120, Kind::Mini, leaf(9)).unwrap_err(),
-        CircularBufferFull
-    );
+    assert!(buffer.alloc(120, Kind::Mini, leaf(9)).is_none());
     assert_eq!(buffer.metrics().allocs, 4);
 
     blocks.into_iter().for_each(|block| buffer.free(block));
@@ -172,10 +169,7 @@ fn has_room_counts_the_filler() {
     // but at offset 448 it would cross 512 and needs a 64-byte filler first.
     assert_eq!(buffer.used(), 288);
     assert!(!buffer.has_room(200));
-    assert_eq!(
-        buffer.alloc(200, Kind::Mini, leaf(9)).unwrap_err(),
-        CircularBufferFull
-    );
+    assert!(buffer.alloc(200, Kind::Mini, leaf(9)).is_none());
     assert_eq!(
         buffer.metrics().fillers,
         0,

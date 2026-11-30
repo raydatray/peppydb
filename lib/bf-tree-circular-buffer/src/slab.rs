@@ -42,6 +42,7 @@ impl Slab {
 
         // SAFETY: `layout` has a nonzero size, checked above.
         let ptr = unsafe { alloc::alloc_zeroed(layout) };
+
         let base = NonNull::new(ptr).unwrap_or_else(|| alloc::handle_alloc_error(layout));
 
         Self {
@@ -71,6 +72,7 @@ impl Slab {
     pub(super) fn contains(&self, ptr: NonNull<u8>, len: usize) -> bool {
         let start = self.base.as_ptr().addr();
         let addr = ptr.as_ptr().addr();
+
         addr >= start
             && addr
                 .checked_add(len)
@@ -92,12 +94,14 @@ impl Slab {
     pub(super) unsafe fn read_bytes<const N: usize>(&self, offset: usize) -> [u8; N] {
         let ptr = self.range(offset, N);
         let mut out = [0u8; N];
+
         // SAFETY: `self.range` bounds-checked `[offset, offset + N)` inside the
         // slab, `out` is a distinct stack buffer, and the caller guarantees no
         // conflicting mutable borrow or unsynchronized write overlaps the range.
         unsafe {
             std::ptr::copy_nonoverlapping(ptr.as_ptr(), out.as_mut_ptr(), N);
         }
+
         out
     }
 
@@ -109,6 +113,7 @@ impl Slab {
     /// concurrent reads or writes to that range.
     pub(super) unsafe fn write_bytes<const N: usize>(&self, offset: usize, bytes: [u8; N]) {
         let ptr = self.range(offset, N);
+
         // SAFETY: `self.range` bounds-checked `[offset, offset + N)` inside the
         // slab, `bytes` is a distinct stack buffer, and the caller guarantees no
         // conflicting borrow or unsynchronized access overlaps the range.
@@ -123,6 +128,7 @@ impl Drop for Slab {
         if self.leaked {
             return;
         }
+
         // SAFETY: `base` came from `alloc_zeroed` with `layout` and is freed
         // only here, once. The owner calls `leak` unless no block is
         // outstanding, so no `Block` points into the memory after this.
