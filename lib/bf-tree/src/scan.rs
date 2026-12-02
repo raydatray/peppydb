@@ -141,7 +141,7 @@ impl Tree {
 }
 
 /// The leaf's mini-page, if it has one.
-fn mini_of(leaf: &impl Locked) -> Option<&bf_tree_mini_page::MiniPage> {
+fn mini_of(leaf: &impl Locked) -> Option<bf_tree_mini_page::MiniPage<'_>> {
     match leaf.residency() {
         Residency::Mini { page, .. } => Some(page),
         Residency::Full(_) | Residency::Base => None,

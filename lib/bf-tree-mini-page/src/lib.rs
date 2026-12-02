@@ -13,7 +13,7 @@ mod write;
 
 pub use class::SizeClasses;
 pub use leaf::{LeafMut, LeafRef, Scan};
-pub use mini::{Apply, Lookup, Mini, MiniPage};
+pub use mini::{Apply, Lookup, Mini, MiniPage, MiniPageMut};
 pub use refs::RefBits;
 pub use write::{BufferError, WriteOutcome, buffer};
 

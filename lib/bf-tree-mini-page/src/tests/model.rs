@@ -154,7 +154,7 @@ impl Model {
         let leaf = &mut self.leaves[index];
         let mut leaf_mut = LeafMut {
             base: Page::mut_from_bytes(&mut leaf.base).unwrap(),
-            mini: leaf.mini.as_deref(),
+            mini: leaf.mini.as_ref().map(Mini::as_ref),
         };
         let mut right = None;
         if leaf_mut.merge_fits().unwrap() {
@@ -225,7 +225,7 @@ impl Model {
             .flat_map(|leaf| {
                 let view = LeafRef {
                     base: leaf.base(),
-                    mini: leaf.mini.as_deref(),
+                    mini: leaf.mini.as_ref().map(Mini::as_ref),
                 };
                 view.range(start, end)
                     .unwrap()
