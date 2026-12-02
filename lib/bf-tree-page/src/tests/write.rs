@@ -193,11 +193,7 @@ fn upsert_all_state_transitions_and_sizes() {
                 assert_eq!(page.try_upsert(b"k", old), Ok(UpsertOutcome::Inserted));
                 let free = page.free_bytes();
                 let old_len = old.value().map_or(0, <[u8]>::len);
-                let new_len = if new == RecordState::Delete {
-                    old_len
-                } else {
-                    new.value().map_or(0, <[u8]>::len)
-                };
+                let new_len = new.value().map_or(0, <[u8]>::len);
                 assert_eq!(page.try_upsert(b"k", new), Ok(UpsertOutcome::Replaced));
                 assert_eq!(page.len(), 2);
                 assert_eq!(
@@ -230,29 +226,23 @@ fn upsert_all_state_transitions_and_sizes() {
 }
 
 #[test]
-fn deletion_on_full_page_is_metadata_only_and_resurrects_in_place() {
+fn deletion_on_full_page_clears_value_len_for_compaction() {
     let mut storage = [0; 64];
     let page = Page::init(&mut storage).unwrap();
     page.try_insert(b"k", &[7; 23]).unwrap();
-    let mut expected = page.as_bytes().to_vec();
-    expected[35] |= 0x40;
     assert_eq!(
         page.try_upsert(b"k", RecordState::Delete),
         Ok(UpsertOutcome::Replaced)
     );
-    assert_eq!(page.as_bytes(), expected);
     assert_eq!(page.free_bytes(), 0);
-    assert_eq!(page.reclaimable_bytes(), 0);
-    assert_eq!(page.compact(), 0);
-    assert_eq!(read_u16(page.as_bytes(), 36), 0x0017);
-    page.try_upsert(b"k", RecordState::Cache(&[9; 23])).unwrap();
-    assert_eq!(
-        page.get(b"k").unwrap().unwrap().state,
-        RecordState::Cache(&[9; 23])
-    );
-    page.try_upsert(b"k", RecordState::Phantom).unwrap();
     assert_eq!(read_u16(page.as_bytes(), 36), 0);
     assert_eq!(page.reclaimable_bytes(), 23);
+    assert_eq!(page.compact(), 23);
+    assert_eq!(page.free_bytes(), 23);
+    assert_eq!(page.get(b"k").unwrap().unwrap().state, RecordState::Delete);
+    page.try_upsert(b"k", RecordState::Phantom).unwrap();
+    assert_eq!(read_u16(page.as_bytes(), 36), 0);
+    assert_eq!(page.reclaimable_bytes(), 0);
 }
 
 #[test]

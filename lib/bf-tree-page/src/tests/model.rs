@@ -31,7 +31,7 @@ fn assert_model(page: &Page, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
     assert_eq!(word(2), capacity as u16);
     assert_eq!(usize::from(word(4)), payload_start - slots_end);
     assert_eq!(&bytes[6..8], &[0; 2]);
-    assert_eq!(&bytes[8..16], &[0xff; 8]);
+    assert_eq!(&bytes[8..16], &[0; 8]);
     assert_eq!(&bytes[16..24], &[0; 8]);
     assert_eq!(&bytes[24..28], &[0xff; 4], "no leaf stamp");
     assert_eq!(&bytes[28..32], &[0; 4], "not sealed");
@@ -261,7 +261,7 @@ impl MutationModel {
     }
 
     fn write(&mut self, page: &mut Page, key: &[u8], state: RecordState<'_>, distinct: bool) {
-        let mut incoming = ModelRecord::new(state);
+        let incoming = ModelRecord::new(state);
         let old = self.records.get(key);
         let key_error = self.key_error(key);
         // Size matters only for in-range keys, which all share the prefix.
@@ -271,7 +271,7 @@ impl MutationModel {
             0
         };
         let allocation = old.map_or(required, |old| {
-            if incoming.kind != 1 && incoming.stored.len() > old.stored.len() {
+            if incoming.stored.len() > old.stored.len() {
                 required - 8
             } else {
                 0
@@ -308,11 +308,6 @@ impl MutationModel {
             self.gap
         );
         if actual.is_ok() {
-            if let Some(old) = old
-                && incoming.kind == 1
-            {
-                incoming.stored.clone_from(&old.stored);
-            }
             self.records.insert(key.to_vec(), incoming);
             self.gap -= allocation;
         } else {

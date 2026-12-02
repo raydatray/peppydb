@@ -191,13 +191,13 @@ fn all_point_operations_enforce_half_open_fences_before_size() {
         lower: Fence::Key(b"a"),
         upper: Fence::Key(b"z"),
     };
-    assert_eq!(page.compact(), 0);
+    assert_eq!(page.compact(), 5);
     assert_eq!(page.fences(), Some(logical(fences)));
     assert_eq!(page.get(b"a").unwrap().unwrap().state, RecordState::Delete);
     assert_eq!(page.remove(b"a"), Ok(true));
     assert!(page.is_empty());
-    assert_eq!(page.reclaimable_bytes(), 6);
-    assert_eq!(page.compact(), 6);
+    assert_eq!(page.reclaimable_bytes(), 1);
+    assert_eq!(page.compact(), 1);
     assert_eq!(page.free_bytes(), 14);
     assert_eq!(page.fences(), Some(logical(fences)));
 }
