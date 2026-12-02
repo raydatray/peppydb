@@ -292,7 +292,7 @@ impl Tree {
             leaf.put_mini(Some(mini));
             return;
         };
-        let mut fresh = Mini::new(block, leaf.id());
+        let mut fresh = Mini::new(block);
         mini.copy_into(&mut fresh, true);
         leaf.put_mini(Some(fresh));
         buffer.free(mini.block);

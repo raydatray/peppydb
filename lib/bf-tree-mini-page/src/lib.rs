@@ -2,9 +2,8 @@
 //! caches records above the leaf's base page (BF-Tree paper, §§3.1, 5).
 //!
 //! A logical leaf is a fenced base page plus at most one mini-page. The
-//! mini-page is unfenced, names its leaf in `backing_leaf`, may hold any
-//! record kind, and has a capacity from a ladder of size classes. It lives in
-//! a block of the circular buffer.
+//! mini-page is unfenced, may hold any record kind, and has a capacity from a
+//! ladder of size classes. It lives in a block of the circular buffer.
 
 mod class;
 mod leaf;

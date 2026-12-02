@@ -217,6 +217,15 @@ fn each_check_rejects_its_targeted_corruption() {
     assert_eq!(reason(&image), "unknown header flags");
 
     let mut image = valid.clone();
+    image[8] = 1;
+    assert_eq!(reason(&image), "reserved header bytes are nonzero");
+
+    let mut image = valid.clone();
+    // Turn record 0 ("kb" -> "1") into Delete while leaving value_len = 1.
+    image[48 + 3] |= 0x40;
+    assert_eq!(reason(&image), "absence record carries a value");
+
+    let mut image = valid.clone();
     set_u16(&mut image, 0, HAS_FENCES | 13);
     assert_eq!(reason(&image), "slot directory does not fit");
 

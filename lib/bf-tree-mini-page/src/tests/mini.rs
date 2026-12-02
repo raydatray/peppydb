@@ -3,19 +3,18 @@ use bf_tree_page::{PageError, RecordState};
 use super::*;
 
 #[test]
-fn a_new_mini_page_is_empty_unfenced_and_names_its_leaf() {
+fn a_new_mini_page_is_empty_and_unfenced() {
     let mut bytes = vec![0xff; 128];
-    let mini = MiniPage::init(&mut bytes, leaf(9));
-    assert_eq!(mini.backing_leaf(), leaf(9));
+    let mini = MiniPage::init(&mut bytes);
     assert!(mini.page().is_empty());
     assert!(mini.page().fences().is_none());
-    assert_eq!(MiniPage::from_bytes(&bytes).backing_leaf(), leaf(9));
+    assert!(MiniPage::from_bytes(&bytes).page().is_empty());
 }
 
 #[test]
 fn lookup_marking_answers_per_kind_and_marks_exactly_the_hit_slot() {
     let mut bytes = vec![0; 256];
-    let mini = MiniPage::init(&mut bytes, leaf(1));
+    let mini = MiniPage::init(&mut bytes);
     let page = mini.page_mut();
     page.try_insert_record(b"a", RecordState::Insert(b"1"))
         .unwrap();
@@ -65,7 +64,7 @@ fn apply_follows_the_record_table_cell_by_cell() {
     for state in incoming {
         for before in buffered {
             let mut bytes = vec![0; 256];
-            let mini = MiniPage::init(&mut bytes, leaf(1));
+            let mini = MiniPage::init(&mut bytes);
             let mut refs = RefBits::default();
             if let Some(before) = before {
                 mini.apply(&mut refs, b"k", before).unwrap();
@@ -90,7 +89,7 @@ fn apply_follows_the_record_table_cell_by_cell() {
 #[test]
 fn apply_errors_leave_the_page_unchanged() {
     let mut bytes = vec![0; 64];
-    let mini = MiniPage::init(&mut bytes, leaf(1));
+    let mini = MiniPage::init(&mut bytes);
     let mut refs = RefBits::default();
     mini.apply(&mut refs, b"a", RecordState::Insert(&[1; 16]))
         .unwrap();
@@ -114,7 +113,7 @@ fn apply_errors_leave_the_page_unchanged() {
 #[test]
 fn reference_bits_follow_their_slots_through_insertions() {
     let mut bytes = vec![0; 512];
-    let mini = MiniPage::init(&mut bytes, leaf(1));
+    let mini = MiniPage::init(&mut bytes);
     let mut refs = RefBits::default();
     for key in [b"m", b"c", b"x"] {
         mini.apply(&mut refs, key, RecordState::Cache(b"v"))
@@ -145,7 +144,7 @@ fn reference_bits_follow_their_slots_through_insertions() {
 #[test]
 fn copy_into_keeps_dirty_records_and_drops_cold_clean_ones_only_when_asked() {
     let mut bytes = vec![0; 512];
-    let mini = MiniPage::init(&mut bytes, leaf(4));
+    let mini = MiniPage::init(&mut bytes);
     let mut refs = RefBits::default();
     let records = [
         (&b"a"[..], RecordState::Insert(b"1")),
@@ -168,12 +167,10 @@ fn copy_into_keeps_dirty_records_and_drops_cold_clean_ones_only_when_asked() {
         keys(copy),
         [b"a", b"b", b"c", b"d", b"e"].map(|k| k.to_vec())
     );
-    assert_eq!(copy.backing_leaf(), leaf(4));
 
     let mut kept = vec![0; 256];
     let copy = mini.copy_into(&refs, &mut kept, true);
     assert_eq!(keys(copy), [b"a", b"b", b"c"].map(|k| k.to_vec()));
-    assert_eq!(copy.backing_leaf(), leaf(4));
 
     let dirty: Vec<_> = mini.dirty().map(|r| r.key.to_vec()).collect();
     assert_eq!(dirty, [b"a".to_vec(), b"b".to_vec()]);
@@ -184,13 +181,12 @@ fn a_mini_lives_in_a_circular_buffer_block() {
     use bf_tree_circular_buffer::{CircularBuffer, Kind};
 
     let buffer = CircularBuffer::new(1024, &[64, 128], 0).unwrap();
-    let mut mini = Mini::new(buffer.alloc(64, Kind::Mini, leaf(3)).unwrap(), leaf(3));
-    assert_eq!(mini.backing_leaf(), leaf(3));
+    let mut mini = Mini::new(buffer.alloc(64, Kind::Mini, leaf(3)).unwrap());
     mini.apply(b"k", RecordState::Cache(b"v")).unwrap();
     assert_eq!(mini.lookup_marking(b"k"), Lookup::Found(b"v"));
     assert!(mini.refs.is_set(0));
 
-    let mut grown = Mini::new(buffer.alloc(128, Kind::Mini, leaf(3)).unwrap(), leaf(3));
+    let mut grown = Mini::new(buffer.alloc(128, Kind::Mini, leaf(3)).unwrap());
     mini.copy_into(&mut grown, true);
     assert_eq!(grown.lookup_marking(b"k"), Lookup::Found(b"v"));
     assert_eq!(grown.page().capacity(), 128);

@@ -161,19 +161,3 @@ fn a_fixture_applies_into_the_mini_page_a_put_created() {
     let all: Vec<_> = tree.iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(all, [(b"b".to_vec(), b"fixture".to_vec())]);
 }
-
-#[test]
-fn a_mini_page_naming_another_leaf_fails_the_invariants() {
-    let tree = small();
-    tree.leaves
-        .install_mini(leaf0(), &[(b"a", RecordState::Insert(b"x"))])
-        .unwrap();
-    assert_eq!(tree.check_invariants(), Ok(()));
-    // Rewrite the backing leaf in the mini-page's header.
-    tree.leaves
-        .corrupt_mini_backing(leaf0(), LeafId::new(9).unwrap());
-    assert_eq!(
-        tree.check_invariants(),
-        Err(InvariantError::BadMiniPage(leaf0()))
-    );
-}

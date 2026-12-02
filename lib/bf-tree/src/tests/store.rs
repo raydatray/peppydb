@@ -519,7 +519,6 @@ fn assert_stamped(tree: &Tree) {
         assert!(bf_tree_page::verify_stored_checksum(&bytes), "leaf {index}");
         let page = Page::validate(&bytes).unwrap();
         assert_eq!(page.leaf(), Some(leaf(index as u64)));
-        assert_eq!(page.backing_leaf(), None, "base pages overlay nothing");
     }
 }
 

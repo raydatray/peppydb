@@ -17,7 +17,7 @@ fn initialize_all_capacities_on_unaligned_buffers() {
             &((capacity - 32) as u16).to_le_bytes()
         );
         assert_eq!(&page.as_bytes()[6..8], &[0, 0]);
-        assert_eq!(&page.as_bytes()[8..16], &[0xff; 8]);
+        assert_eq!(&page.as_bytes()[8..16], &[0; 8]);
         assert!(page.as_bytes()[16..24].iter().all(|&byte| byte == 0));
         assert_eq!(&page.as_bytes()[24..28], &[0xff; 4], "no leaf");
         assert!(page.as_bytes()[28..].iter().all(|&byte| byte == 0));
@@ -62,43 +62,6 @@ fn errors_implement_std_error_with_messages() {
 }
 
 #[test]
-fn the_backing_leaf_round_trips_and_survives_rebuilds() {
-    use bf_tree_node_id::LeafId;
-
-    let mut bytes = vec![0; 256];
-    let page = Page::init(&mut bytes).unwrap();
-    assert_eq!(page.backing_leaf(), None);
-
-    let leaf = LeafId::new(42).unwrap();
-    page.set_backing_leaf(Some(leaf));
-    assert_eq!(page.backing_leaf(), Some(leaf));
-    page.try_insert(b"a", b"1").unwrap();
-    page.try_upsert(b"a", RecordState::Insert(b"")).unwrap();
-    page.compact();
-    assert_eq!(page.backing_leaf(), Some(leaf));
-    page.set_backing_leaf(None);
-    assert_eq!(page.backing_leaf(), None);
-
-    // Both split outputs inherit the field.
-    let unbounded = Fences {
-        lower: Fence::Unbounded,
-        upper: Fence::Unbounded,
-    };
-    let mut left = vec![0; 128];
-    let mut right = vec![0; 128];
-    let page = Page::init_with_fences(&mut left, unbounded).unwrap();
-    page.set_backing_leaf(Some(leaf));
-    for key in [&b"a"[..], b"b", b"c"] {
-        page.try_insert(key, b"0123456789").unwrap();
-    }
-    let split = page
-        .merge_batch_split(&mut right, [live(b"d", b"0123456789")].into_iter())
-        .unwrap();
-    assert_eq!(split.right.backing_leaf(), Some(leaf));
-    assert_eq!(page.backing_leaf(), Some(leaf));
-}
-
-#[test]
 fn the_leaf_stamp_round_trips_and_rejects_ids_beyond_32_bits() {
     use bf_tree_node_id::LeafId;
 
@@ -109,7 +72,6 @@ fn the_leaf_stamp_round_trips_and_rejects_ids_beyond_32_bits() {
         let leaf = LeafId::new(raw).unwrap();
         page.set_leaf(Some(leaf)).unwrap();
         assert_eq!(page.leaf(), Some(leaf));
-        assert_eq!(page.backing_leaf(), None, "the fields are independent");
     }
     let stamped = page.leaf();
     for raw in [u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX - 1] {
@@ -161,7 +123,7 @@ fn a_sealed_checksum_detects_any_flipped_byte() {
 }
 
 #[test]
-fn split_outputs_inherit_the_leaf_stamp_and_the_stale_checksum() {
+fn split_outputs_inherit_the_leaf_stamp_and_clear_checksum() {
     use bf_tree_node_id::LeafId;
 
     let unbounded = Fences {
@@ -181,6 +143,8 @@ fn split_outputs_inherit_the_leaf_stamp_and_the_stale_checksum() {
         .merge_batch_split(&mut right, [live(b"d", b"0123456789")].into_iter())
         .unwrap();
     assert_eq!(split.right.leaf(), Some(leaf));
+    assert_eq!(split.right.stored_checksum(), 0, "rebuilds clear crc");
+    assert_eq!(page.stored_checksum(), 0, "rebuilds clear crc");
     assert!(!split.right.verify_checksum(), "only the tree seals");
     assert!(!page.verify_checksum());
 }

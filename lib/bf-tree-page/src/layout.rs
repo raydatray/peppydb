@@ -9,8 +9,6 @@ pub(super) const HEADER_BYTES: usize = 32;
 pub(super) const SLOT_BYTES: usize = 8;
 pub(super) const PREVIEW_BYTES: usize = 2;
 
-/// Raw value for "no backing leaf"; equal to `LeafId`'s reserved raw value.
-pub(super) const NO_BACKING_LEAF: u64 = u64::MAX;
 /// Raw value of the 32-bit `leaf` field for "no leaf".
 pub(super) const NO_LEAF: u32 = u32::MAX;
 /// Byte range of the `crc` field, which the checksum takes as zero.
@@ -46,8 +44,8 @@ pub(super) struct Header {
     /// Length of the key prefix stored once in the low fence and omitted from
     /// the high fence and every record. Zero unless both fences are finite.
     pub(super) prefix_len: U16,
-    /// The `LeafId` a mini-page overlays, or `NO_BACKING_LEAF`.
-    pub(super) backing_leaf: U64,
+    /// Reserved bytes, always zero.
+    pub(super) reserved: U64,
     /// The write sequence of the tree write-through that stored this page;
     /// zero in pages never stored (plan 0018).
     pub(super) write_seq: U64,

@@ -3,12 +3,11 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 use std::ops::{Deref, DerefMut};
 
 use bf_tree_circular_buffer::Block;
-use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError, RecordRef, RecordState, UpsertOutcome};
 
 use super::RefBits;
 
-/// An unfenced page whose `backing_leaf` names the leaf it overlays.
+/// An unfenced page overlaying a base leaf.
 #[derive(Debug, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
 pub struct MiniPage(Page);
@@ -34,11 +33,10 @@ pub enum Lookup<'a> {
 }
 
 impl MiniPage {
-    /// Initialize an empty mini-page for `backing` over `bytes`. Panics unless
+    /// Initialize an empty mini-page over `bytes`. Panics unless
     /// `bytes.len()` is a legal page capacity, as every size class is.
-    pub fn init(bytes: &mut [u8], backing: LeafId) -> &mut Self {
-        let page = Page::init(bytes).expect("size classes are legal capacities");
-        page.set_backing_leaf(Some(backing));
+    pub fn init(bytes: &mut [u8]) -> &mut Self {
+        let _ = Page::init(bytes).expect("size classes are legal capacities");
         Self::from_bytes_mut(bytes)
     }
 
@@ -59,13 +57,6 @@ impl MiniPage {
     #[cfg(test)]
     pub(crate) fn page_mut(&mut self) -> &mut Page {
         &mut self.0
-    }
-
-    /// The leaf this mini-page overlays.
-    pub fn backing_leaf(&self) -> LeafId {
-        self.0
-            .backing_leaf()
-            .expect("mini-pages name their backing leaf")
     }
 
     /// Look up `key` with one search and mark its reference bit on a hit.
@@ -119,18 +110,17 @@ impl MiniPage {
         self.0.compact()
     }
 
-    /// Rebuild into `dst` with the same backing leaf. With
-    /// `discard_cold_clean`, `Cache` and `Phantom` records whose bit is clear
-    /// are dropped. The caller starts the copy with clear bits. Panics if the
-    /// kept records do not fit `dst`; callers copy into a class at least as
-    /// large as the content.
+    /// Rebuild into `dst`. With `discard_cold_clean`, `Cache` and `Phantom`
+    /// records whose bit is clear are dropped. The caller starts the copy with
+    /// clear bits. Panics if the kept records do not fit `dst`; callers copy
+    /// into a class at least as large as the content.
     pub fn copy_into<'d>(
         &self,
         refs: &RefBits,
         dst: &'d mut [u8],
         discard_cold_clean: bool,
     ) -> &'d mut Self {
-        let copy = MiniPage::init(dst, self.backing_leaf());
+        let copy = MiniPage::init(dst);
         let mut key = Vec::new();
         for (index, record) in self.0.iter().enumerate() {
             if discard_cold_clean && !record.state.kind().is_dirty() && !refs.is_set(index) {
@@ -162,9 +152,9 @@ pub struct Mini {
 }
 
 impl Mini {
-    /// Initialize `block` as an empty mini-page for `backing`.
-    pub fn new(mut block: Block, backing: LeafId) -> Self {
-        MiniPage::init(block.as_mut(), backing);
+    /// Initialize `block` as an empty mini-page.
+    pub fn new(mut block: Block) -> Self {
+        MiniPage::init(block.as_mut());
         Self {
             block,
             refs: Box::default(),
