@@ -669,7 +669,7 @@ impl LeafMap {
                     .circular_buffer
                     .alloc(class, bf_tree_circular_buffer::Kind::Mini, id)
                     .ok_or(TreeError::InvalidConfig("circular buffer full"))?;
-                Mini::new(block, id)
+                Mini::new(block)
             }
         };
         let applied = records
@@ -677,15 +677,6 @@ impl LeafMap {
             .try_for_each(|(key, state)| mini.apply(key, *state).map(drop));
         leaf.put_mini(Some(mini));
         Ok(applied?)
-    }
-
-    /// Point leaf `id`'s mini-page at another leaf, to test the checker.
-    pub(super) fn corrupt_mini_backing(&self, id: LeafId, other: LeafId) {
-        let mut leaf = self.write(id).unwrap();
-        let mut mini = leaf.take_mini().expect("a mini-page");
-        let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(mini.block.as_mut()).unwrap();
-        page.set_backing_leaf(Some(other));
-        leaf.put_mini(Some(mini));
     }
 
     /// A copy of leaf `id`'s mini-page bytes, if it has one.

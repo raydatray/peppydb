@@ -3,7 +3,7 @@ use zerocopy::FromBytes;
 use super::layout::{
     COUNT_MASK, HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, LOW_INFINITY, SLOT_BYTES, Slot,
 };
-use super::{Fence, Page, PageError};
+use super::{Fence, Page, PageError, RecordKind};
 
 impl Page {
     /// Check bytes of unknown provenance and view them as a page.
@@ -38,6 +38,10 @@ impl Page {
         let flags = page.header.count_and_flags.get() & !COUNT_MASK;
         if flags & !HAS_FENCES != 0 {
             return Err(corrupt("unknown header flags"));
+        }
+
+        if page.header.reserved.get() != 0 {
+            return Err(corrupt("reserved header bytes are nonzero"));
         }
 
         let count = page.slot_count();
@@ -75,6 +79,13 @@ impl Page {
 
             if !is_fence && slot.key_len() == 0 {
                 return Err(corrupt("empty record key"));
+            }
+
+            if !is_fence
+                && matches!(slot.kind(), RecordKind::Delete | RecordKind::Phantom)
+                && slot.value_len() != 0
+            {
+                return Err(corrupt("absence record carries a value"));
             }
 
             let payload = page
@@ -143,6 +154,9 @@ impl Page {
         }
         if flags & HAS_FENCES == 0 || page.slot_count() < 2 {
             return Err(corrupt("page has no fences"));
+        }
+        if page.header.reserved.get() != 0 {
+            return Err(corrupt("reserved header bytes are nonzero"));
         }
         let gap_end = HEADER_BYTES + page.slot_count() * SLOT_BYTES + page.free_bytes();
         if gap_end > capacity {

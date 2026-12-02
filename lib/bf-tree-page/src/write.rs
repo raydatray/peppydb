@@ -29,10 +29,10 @@ impl Page {
 
     /// Insert or replace using existing storage and the contiguous free gap.
     ///
-    /// Deleting an existing entry changes only its kind and retains its value
-    /// allocation. Smaller replacements leave holes; growing ones allocate a
-    /// complete new payload. No path
-    /// compacts implicitly, and every error preserves the complete page image.
+    /// Deleting an existing entry clears its value length so compaction can
+    /// reclaim the old value bytes. Smaller replacements leave holes; growing
+    /// ones allocate a complete new payload. No path compacts implicitly, and
+    /// every error preserves the complete page image.
     pub fn try_upsert(
         &mut self,
         key: &[u8],
@@ -61,32 +61,30 @@ impl Page {
 
         let mut slot = self.slots()[index];
 
-        if state != RecordState::Delete {
-            let value = state.value().unwrap_or_default();
-            if value.len() <= slot.value_len() {
-                let start = self.suffix_range(&slot).end;
-                self.as_mut_bytes()[start..start + value.len()].copy_from_slice(value);
+        let value = state.value().unwrap_or_default();
+        if value.len() <= slot.value_len() {
+            let start = self.suffix_range(&slot).end;
+            self.as_mut_bytes()[start..start + value.len()].copy_from_slice(value);
 
-                slot.set_value_len(value.len() as u16);
-            } else {
-                let payload_len = needed - SLOT_BYTES;
-                let free = self.free_bytes();
-                if payload_len > free {
-                    return Err(PageError::PageFull);
-                }
-
-                let end = HEADER_BYTES + self.slot_count() * SLOT_BYTES + free;
-                let offset = end - payload_len;
-                let suffix = &key[self.prefix_len()..];
-                let value_start = offset + suffix.len();
-                self.as_mut_bytes()[offset..value_start].copy_from_slice(suffix);
-                self.as_mut_bytes()[value_start..end].copy_from_slice(value);
-
-                slot.offset.set(offset as u16);
-                slot.set_value_len(value.len() as u16);
-
-                self.header.remaining_size.set((free - payload_len) as u16);
+            slot.set_value_len(value.len() as u16);
+        } else {
+            let payload_len = needed - SLOT_BYTES;
+            let free = self.free_bytes();
+            if payload_len > free {
+                return Err(PageError::PageFull);
             }
+
+            let end = HEADER_BYTES + self.slot_count() * SLOT_BYTES + free;
+            let offset = end - payload_len;
+            let suffix = &key[self.prefix_len()..];
+            let value_start = offset + suffix.len();
+            self.as_mut_bytes()[offset..value_start].copy_from_slice(suffix);
+            self.as_mut_bytes()[value_start..end].copy_from_slice(value);
+
+            slot.offset.set(offset as u16);
+            slot.set_value_len(value.len() as u16);
+
+            self.header.remaining_size.set((free - payload_len) as u16);
         }
         slot.set_kind(state.kind());
         self.slots_mut()[index] = slot;

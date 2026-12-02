@@ -56,24 +56,23 @@ fn fragmented_insertion_fails_without_implicit_compaction() {
 }
 
 #[test]
-fn compaction_preserves_physical_tombstone_values_and_metadata() {
+fn compaction_reclaims_deleted_values_and_preserves_metadata() {
     let mut storage = [0; 128];
     let page = Page::init(&mut storage).unwrap();
     for (key, state) in [
         (b"a", RecordState::Insert(b"live")),
-        (b"b", RecordState::Insert(b"retained")),
+        (b"b", RecordState::Insert(b"reclaimed")),
         (b"c", RecordState::Cache(b"cached")),
         (b"d", RecordState::Phantom),
         (b"e", RecordState::Delete),
     ] {
         page.try_insert_record(key, state).unwrap();
     }
-    // Mark `b` deleted while keeping its value bytes.
-    page.as_mut_bytes()[43] |= 0x40;
+    page.try_upsert(b"b", RecordState::Delete).unwrap();
     page.header
         .count_and_flags
         .set(page.header.count_and_flags.get() | 0x3000);
-    page.as_mut_bytes()[8..32].fill(0xa5);
+    page.as_mut_bytes()[16..32].fill(0xa5);
     page.remove(b"a").unwrap();
     let metadata = page.as_bytes()[6..32].to_vec();
     let records: Vec<_> = page
@@ -87,9 +86,10 @@ fn compaction_preserves_physical_tombstone_values_and_metadata() {
         })
         .collect();
     let free = page.free_bytes();
-    assert_eq!(page.reclaimable_bytes(), 5);
-    assert_eq!(page.compact(), 5);
-    assert_eq!(page.free_bytes(), free + 5);
+    // 5 bytes from removed `a` ("a" + "live") + 9 bytes from deleted `b` ("reclaimed").
+    assert_eq!(page.reclaimable_bytes(), 14);
+    assert_eq!(page.compact(), 14);
+    assert_eq!(page.free_bytes(), free + 14);
     assert_eq!(page.reclaimable_bytes(), 0);
     assert_eq!(&page.as_bytes()[6..32], metadata);
     assert_eq!(read_u16(page.as_bytes(), 0), 0x3004);
@@ -104,9 +104,7 @@ fn compaction_preserves_physical_tombstone_values_and_metadata() {
         })
         .collect();
     assert_eq!(actual, records);
-    let offset = usize::from(read_u16(page.as_bytes(), 32));
-    assert_eq!(read_u16(page.as_bytes(), 36), 0x0008);
-    assert_eq!(&page.as_bytes()[offset..offset + 9], b"bretained");
+    assert_eq!(read_u16(page.as_bytes(), 36), 0);
     assert_eq!(page.get(b"b").unwrap().unwrap().state, RecordState::Delete);
     assert_eq!(page.compact(), 0);
 }

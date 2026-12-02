@@ -5,7 +5,6 @@ use super::layout::{HEADER_BYTES, SLOT_BYTES};
 
 impl Page {
     /// Unreachable payload bytes, excluding the contiguous free gap.
-    /// Retained tombstone value allocations remain reachable.
     pub fn reclaimable_bytes(&self) -> usize {
         let reachable: usize = (0..self.slot_count())
             .filter_map(|index| self.payload_range(index))

@@ -226,7 +226,7 @@ fn non_insert_records_are_dropped_and_header_metadata_is_inherited() {
     page.try_upsert(b"f", RecordState::Insert(b"retained"))
         .unwrap();
     page.try_upsert(b"f", RecordState::Delete).unwrap();
-    page.as_mut_bytes()[8..32].fill(0x5a);
+    page.as_mut_bytes()[16..32].fill(0x5a);
 
     let (separator, right) = split_and_check(page, b"g", RecordState::Insert(b"new"));
     // Only the `Insert` records `b` and `g` survive the merge.
@@ -240,8 +240,12 @@ fn non_insert_records_are_dropped_and_header_metadata_is_inherited() {
         owned(right_page),
         [(b"g".to_vec(), RecordKind::Insert, Some(b"new".to_vec()))]
     );
-    assert_eq!(&page.as_bytes()[8..32], [0x5a; 24]);
-    assert_eq!(&right[8..32], [0x5a; 24]);
+    assert_eq!(&page.as_bytes()[8..16], [0; 8]);
+    assert_eq!(&page.as_bytes()[16..28], [0x5a; 12]);
+    assert_eq!(&page.as_bytes()[28..32], [0; 4]);
+    assert_eq!(&right[8..16], [0; 8]);
+    assert_eq!(&right[16..28], [0x5a; 12]);
+    assert_eq!(&right[28..32], [0; 4]);
 }
 
 #[test]

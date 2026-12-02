@@ -60,7 +60,6 @@ pub(super) fn compressed_fixture<'s>(
     storage[2..4].copy_from_slice(&(capacity as u16).to_le_bytes());
     storage[4..6].copy_from_slice(&(gap as u16).to_le_bytes());
     storage[6..8].copy_from_slice(&(prefix_len as u16).to_le_bytes());
-    storage[8..16].fill(0xff);
     storage[24..28].fill(0xff); // no leaf stamp
     Page::mut_from_bytes(storage).unwrap()
 }
@@ -379,11 +378,7 @@ fn upsert_transitions_on_compressed_pages_preserve_holes() {
                 );
                 let free = page.free_bytes();
                 let old_len = old.value().map_or(0, <[u8]>::len);
-                let new_len = if new == RecordState::Delete {
-                    old_len
-                } else {
-                    new.value().map_or(0, <[u8]>::len)
-                };
+                let new_len = new.value().map_or(0, <[u8]>::len);
                 assert_eq!(
                     page.try_upsert(b"acct/150", new),
                     Ok(UpsertOutcome::Replaced)
@@ -469,10 +464,11 @@ fn removing_every_record_preserves_fences_and_the_stored_prefix() {
         page.try_insert(key, &vec![index as u8; index]).unwrap();
     }
     page.try_upsert(b"key/c", RecordState::Delete).unwrap();
-    let mut holes = 0;
+    // Deleting `key/c` turned its 2-byte value into a hole immediately.
+    let mut holes = 2;
     for (index, &key) in keys.iter().enumerate().rev() {
         assert_eq!(page.remove(key), Ok(true));
-        holes += key.len() - 4 + index;
+        holes += key.len() - 4 + if key == b"key/c" { 0 } else { index };
         assert_eq!(page.reclaimable_bytes(), holes);
     }
     assert!(page.is_empty());

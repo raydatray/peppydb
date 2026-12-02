@@ -282,20 +282,18 @@ impl Model {
         }
 
         for leaf in &self.leaves {
-            // Base: valid, fenced, no backing leaf, Insert records only.
+            // Base: valid, fenced, Insert records only.
             let base = Page::validate(&leaf.base).unwrap();
             assert!(base.fences().is_some());
-            assert_eq!(base.backing_leaf(), None);
             assert!(
                 base.iter()
                     .all(|record| record.state.kind() == RecordKind::Insert)
             );
 
             let Some(mini) = &leaf.mini else { continue };
-            // Mini-page: valid, unfenced, names its leaf, a class capacity.
+            // Mini-page: valid, unfenced, a class capacity.
             let page = Page::validate(mini.block.as_ref()).unwrap();
             assert!(page.fences().is_none());
-            assert_eq!(page.backing_leaf(), Some(leaf.id));
             assert!(self.classes.as_slice().contains(&page.capacity()));
             for record in page.iter() {
                 let key = record.key.to_vec();

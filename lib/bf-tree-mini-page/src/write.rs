@@ -58,7 +58,7 @@ pub fn buffer(
         let block = circular_buffer
             .alloc(first_class, Kind::Mini, leaf)
             .ok_or(BufferError::Full)?;
-        *slot = Some(Mini::new(block, leaf));
+        *slot = Some(Mini::new(block));
     }
 
     loop {
@@ -86,7 +86,7 @@ pub fn buffer(
                 let block = circular_buffer
                     .alloc(next, Kind::Mini, leaf)
                     .ok_or(BufferError::Full)?;
-                let mut grown = Mini::new(block, leaf);
+                let mut grown = Mini::new(block);
                 mini.copy_into(&mut grown, true);
                 let old = slot.replace(grown).expect("the slot held a mini-page");
                 circular_buffer.free(old.block);

@@ -49,8 +49,8 @@ mod write;
 pub use fence::{Fence, Fences};
 pub use key::KeyRef;
 use layout::{
-    COUNT_MASK, CRC_RANGE, HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, Header, LOW_INFINITY,
-    NO_BACKING_LEAF, NO_LEAF, Slot,
+    COUNT_MASK, CRC_RANGE, HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, Header, LOW_INFINITY, NO_LEAF,
+    Slot,
 };
 pub use read::Iter;
 pub use record::{RecordKind, RecordRef, RecordState};
@@ -126,22 +126,9 @@ impl Page {
         page.header
             .remaining_size
             .set((capacity - HEADER_BYTES) as u16);
-        page.header.backing_leaf.set(NO_BACKING_LEAF);
         page.header.leaf.set(NO_LEAF);
 
         Ok(page)
-    }
-
-    /// The leaf a mini-page overlays, or `None` for a base page.
-    pub fn backing_leaf(&self) -> Option<LeafId> {
-        LeafId::new(self.header.backing_leaf.get())
-    }
-
-    /// Record the leaf this page overlays, or clear it.
-    pub fn set_backing_leaf(&mut self, leaf: Option<LeafId>) {
-        self.header
-            .backing_leaf
-            .set(leaf.map_or(NO_BACKING_LEAF, LeafId::raw));
     }
 
     /// The leaf this stored base page belongs to, or `None`. Only pages the
