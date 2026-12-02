@@ -29,7 +29,7 @@ fn range_merges_base_and_mini_and_hides_absent_keys() {
     }
 
     let mut mini_bytes = vec![0; 256];
-    let mini = MiniPage::init(&mut mini_bytes);
+    let mut mini = MiniPageMut::init(&mut mini_bytes);
     let mut refs = RefBits::default();
     let records = [
         (&b"c"[..], RecordState::Insert(b"mini")),
@@ -88,7 +88,7 @@ fn merges_apply_dirty_records_and_drop_clean_ones() {
     page.try_insert(b"d", b"base").unwrap();
 
     let mut mini_bytes = vec![0; 256];
-    let mini = MiniPage::init(&mut mini_bytes);
+    let mut mini = MiniPageMut::init(&mut mini_bytes);
     let mut refs = RefBits::default();
     mini.apply(&mut refs, b"c", RecordState::Insert(b"new"))
         .unwrap();
@@ -154,7 +154,7 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
             }
 
             let mut mini_bytes = vec![0; m];
-            let mini = MiniPage::init(&mut mini_bytes);
+            let mut mini = MiniPageMut::init(&mut mini_bytes);
             let mut refs = RefBits::default();
             let new_value = vec![0xcc; v];
             let mut index = 0;

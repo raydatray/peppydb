@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn a_new_mini_page_is_empty_and_unfenced() {
     let mut bytes = vec![0xff; 128];
-    let mini = MiniPage::init(&mut bytes);
+    let mini = MiniPageMut::init(&mut bytes);
     assert!(mini.page().is_empty());
     assert!(mini.page().fences().is_none());
     assert!(MiniPage::from_bytes(&bytes).page().is_empty());
@@ -14,7 +14,7 @@ fn a_new_mini_page_is_empty_and_unfenced() {
 #[test]
 fn lookup_marking_answers_per_kind_and_marks_exactly_the_hit_slot() {
     let mut bytes = vec![0; 256];
-    let mini = MiniPage::init(&mut bytes);
+    let mut mini = MiniPageMut::init(&mut bytes);
     let page = mini.page_mut();
     page.try_insert_record(b"a", RecordState::Insert(b"1"))
         .unwrap();
@@ -40,7 +40,7 @@ fn lookup_marking_answers_per_kind_and_marks_exactly_the_hit_slot() {
     }
 }
 
-fn kind_of(mini: &MiniPage, key: &[u8]) -> Option<(bf_tree_page::RecordKind, Option<Vec<u8>>)> {
+fn kind_of(mini: MiniPage<'_>, key: &[u8]) -> Option<(bf_tree_page::RecordKind, Option<Vec<u8>>)> {
     let index = mini.page().find_index(key).unwrap()?;
     let state = mini.page().record_at(index).state;
     Some((state.kind(), state.value().map(<[u8]>::to_vec)))
@@ -64,7 +64,7 @@ fn apply_follows_the_record_table_cell_by_cell() {
     for state in incoming {
         for before in buffered {
             let mut bytes = vec![0; 256];
-            let mini = MiniPage::init(&mut bytes);
+            let mut mini = MiniPageMut::init(&mut bytes);
             let mut refs = RefBits::default();
             if let Some(before) = before {
                 mini.apply(&mut refs, b"k", before).unwrap();
@@ -80,7 +80,10 @@ fn apply_follows_the_record_table_cell_by_cell() {
             };
             assert_eq!(result, expected.0, "{state:?} over {before:?}");
             let value = expected.1.value().map(<[u8]>::to_vec);
-            assert_eq!(kind_of(mini, b"k"), Some((expected.1.kind(), value)));
+            assert_eq!(
+                kind_of(mini.as_ref(), b"k"),
+                Some((expected.1.kind(), value))
+            );
             assert_eq!(mini.page().len(), 1);
         }
     }
@@ -89,12 +92,12 @@ fn apply_follows_the_record_table_cell_by_cell() {
 #[test]
 fn apply_errors_leave_the_page_unchanged() {
     let mut bytes = vec![0; 64];
-    let mini = MiniPage::init(&mut bytes);
+    let mut mini = MiniPageMut::init(&mut bytes);
     let mut refs = RefBits::default();
     mini.apply(&mut refs, b"a", RecordState::Insert(&[1; 16]))
         .unwrap();
     let before = bytes.clone();
-    let mini = MiniPage::from_bytes_mut(&mut bytes);
+    let mut mini = MiniPageMut::from_bytes_mut(&mut bytes);
     assert_eq!(
         mini.apply(&mut refs, b"b", RecordState::Insert(&[2; 16])),
         Err(PageError::PageFull)
@@ -113,15 +116,21 @@ fn apply_errors_leave_the_page_unchanged() {
 #[test]
 fn reference_bits_follow_their_slots_through_insertions() {
     let mut bytes = vec![0; 512];
-    let mini = MiniPage::init(&mut bytes);
+    let mut mini = MiniPageMut::init(&mut bytes);
     let mut refs = RefBits::default();
     for key in [b"m", b"c", b"x"] {
         mini.apply(&mut refs, key, RecordState::Cache(b"v"))
             .unwrap();
     }
     // Mark "m" (slot 1) and "x" (slot 2).
-    assert_eq!(mini.lookup_marking(&refs, b"m"), Lookup::Found(b"v"));
-    assert_eq!(mini.lookup_marking(&refs, b"x"), Lookup::Found(b"v"));
+    assert_eq!(
+        mini.as_ref().lookup_marking(&refs, b"m"),
+        Lookup::Found(b"v")
+    );
+    assert_eq!(
+        mini.as_ref().lookup_marking(&refs, b"x"),
+        Lookup::Found(b"v")
+    );
 
     // Inserting before them moves their slots and their bits up.
     for key in [b"a", b"d", b"n"] {
@@ -144,7 +153,7 @@ fn reference_bits_follow_their_slots_through_insertions() {
 #[test]
 fn copy_into_keeps_dirty_records_and_drops_cold_clean_ones_only_when_asked() {
     let mut bytes = vec![0; 512];
-    let mini = MiniPage::init(&mut bytes);
+    let mut mini = MiniPageMut::init(&mut bytes);
     let mut refs = RefBits::default();
     let records = [
         (&b"a"[..], RecordState::Insert(b"1")),
@@ -156,23 +165,24 @@ fn copy_into_keeps_dirty_records_and_drops_cold_clean_ones_only_when_asked() {
     for (key, state) in records {
         mini.apply(&mut refs, key, state).unwrap();
     }
-    mini.lookup_marking(&refs, b"c");
+    mini.as_ref().lookup_marking(&refs, b"c");
 
-    let keys =
-        |page: &MiniPage| -> Vec<Vec<u8>> { page.page().iter().map(|r| r.key.to_vec()).collect() };
+    let keys = |page: MiniPage<'_>| -> Vec<Vec<u8>> {
+        page.page().iter().map(|r| r.key.to_vec()).collect()
+    };
 
     let mut all = vec![0; 1024];
-    let copy = mini.copy_into(&refs, &mut all, false);
+    let copy = mini.as_ref().copy_into(&refs, &mut all, false);
     assert_eq!(
-        keys(copy),
+        keys(copy.as_ref()),
         [b"a", b"b", b"c", b"d", b"e"].map(|k| k.to_vec())
     );
 
     let mut kept = vec![0; 256];
-    let copy = mini.copy_into(&refs, &mut kept, true);
-    assert_eq!(keys(copy), [b"a", b"b", b"c"].map(|k| k.to_vec()));
+    let copy = mini.as_ref().copy_into(&refs, &mut kept, true);
+    assert_eq!(keys(copy.as_ref()), [b"a", b"b", b"c"].map(|k| k.to_vec()));
 
-    let dirty: Vec<_> = mini.dirty().map(|r| r.key.to_vec()).collect();
+    let dirty: Vec<_> = mini.as_ref().dirty().map(|r| r.key.to_vec()).collect();
     assert_eq!(dirty, [b"a".to_vec(), b"b".to_vec()]);
 }
 

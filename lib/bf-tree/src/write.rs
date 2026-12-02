@@ -238,7 +238,7 @@ impl Tree {
             let base = self.leaves.load_base(leaf, &mut scratch.page[..n])?;
             let mut merge = LeafMut {
                 base,
-                mini: Some(&mini),
+                mini: Some(mini.as_ref()),
             };
             if merge.merge_fits()? {
                 merge.merge_in_place()?;
@@ -250,7 +250,7 @@ impl Tree {
             let split = self.split_leaf(leaf.id(), scratch, |base, right| {
                 separator = LeafMut {
                     base,
-                    mini: Some(&mini),
+                    mini: Some(mini.as_ref()),
                 }
                 .merge_split(right)?
                 .separator;

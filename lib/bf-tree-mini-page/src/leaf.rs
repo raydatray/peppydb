@@ -9,7 +9,7 @@ use super::MiniPage;
 #[derive(Clone, Copy, Debug)]
 pub struct LeafRef<'a> {
     pub base: &'a Page,
-    pub mini: Option<&'a MiniPage>,
+    pub mini: Option<MiniPage<'a>>,
 }
 
 impl<'a> LeafRef<'a> {
@@ -49,7 +49,7 @@ impl FusedIterator for Scan<'_> {}
 #[derive(Debug)]
 pub struct LeafMut<'a> {
     pub base: &'a mut Page,
-    pub mini: Option<&'a MiniPage>,
+    pub mini: Option<MiniPage<'a>>,
 }
 
 impl<'a> LeafMut<'a> {
@@ -73,6 +73,6 @@ impl<'a> LeafMut<'a> {
 }
 
 /// The dirty records of `mini`, or none.
-fn dirty(mini: Option<&MiniPage>) -> impl Iterator<Item = RecordRef<'_>> + Clone {
+fn dirty(mini: Option<MiniPage<'_>>) -> impl Iterator<Item = RecordRef<'_>> + Clone {
     mini.into_iter().flat_map(MiniPage::dirty)
 }

@@ -56,29 +56,52 @@ pub(super) struct LeafMap {
 }
 
 #[derive(Debug, Default)]
+enum CachedBlock {
+    #[default]
+    None,
+    Mini(Mini),
+    Full {
+        block: Block,
+        dirty: bool,
+    },
+}
+
+impl CachedBlock {
+    fn block(&self) -> Option<&Block> {
+        match self {
+            Self::None => None,
+            Self::Mini(mini) => Some(&mini.block),
+            Self::Full { block, .. } => Some(block),
+        }
+    }
+
+    fn take_block(&mut self) -> Option<Block> {
+        match std::mem::take(self) {
+            Self::None => None,
+            Self::Mini(mini) => Some(mini.block),
+            Self::Full { block, .. } => Some(block),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct LeafEntry {
     /// The ID names no leaf: a hole left by a leaf that was never written,
     /// or a discarded split half.
     freed: bool,
-    /// A circular-buffer block holding this leaf's mini-page, or, without
-    /// `refs`, its full page.
-    block: Option<Block>,
-    /// Reference bits for the mini-page's slots; `Some` exactly when the
-    /// block is a mini-page.
-    refs: Option<Box<RefBits>>,
+    /// A circular-buffer block holding this leaf's mini-page or cached full page.
+    cached: CachedBlock,
     /// Changes (wrapping) on every block change: allocation, growth,
     /// relocation, merge, promotion. A read's hint applies only if it is
     /// unchanged.
     version: u32,
-    /// A full page is newer than the store. False in every other state.
-    dirty: bool,
 }
 
 /// What a leaf holds in memory besides its base page in the store.
 pub(super) enum Residency<'e> {
     Base,
     Mini {
-        page: &'e MiniPage,
+        page: MiniPage<'e>,
         refs: &'e RefBits,
     },
     /// The circular buffer holds the complete leaf; it answers every key in
@@ -88,15 +111,15 @@ pub(super) enum Residency<'e> {
 
 impl LeafEntry {
     fn residency(&self) -> Residency<'_> {
-        match (&self.block, &self.refs) {
-            (Some(block), Some(refs)) => Residency::Mini {
-                page: MiniPage::from_bytes(block.as_ref()),
-                refs,
+        match &self.cached {
+            CachedBlock::Mini(mini) => Residency::Mini {
+                page: mini.as_ref(),
+                refs: &mini.refs,
             },
-            (Some(block), None) => Residency::Full(
+            CachedBlock::Full { block, .. } => Residency::Full(
                 zerocopy::FromBytes::ref_from_bytes(block.as_ref()).expect("a full page"),
             ),
-            (None, _) => Residency::Base,
+            CachedBlock::None => Residency::Base,
         }
     }
 
@@ -141,7 +164,7 @@ impl Locked for LeafRead<'_> {
     }
 
     fn block_addr(&self) -> Option<usize> {
-        self.entry.block.as_ref().map(Block::addr)
+        self.entry.cached.block().map(Block::addr)
     }
 }
 
@@ -159,7 +182,7 @@ impl Locked for LeafWrite<'_> {
     }
 
     fn block_addr(&self) -> Option<usize> {
-        self.entry.block.as_ref().map(Block::addr)
+        self.entry.cached.block().map(Block::addr)
     }
 }
 
@@ -169,56 +192,63 @@ impl LeafWrite<'_> {
     /// A full page is left in place, and `None` returned.
     pub(super) fn take_mini(&mut self) -> Option<Mini> {
         self.entry.bump();
-        let refs = self.entry.refs.take()?;
-        let block = self.entry.block.take().expect("refs come with a block");
-        Some(Mini { block, refs })
+        if !matches!(self.entry.cached, CachedBlock::Mini(_)) {
+            return None;
+        }
+        match std::mem::take(&mut self.entry.cached) {
+            CachedBlock::Mini(mini) => Some(mini),
+            _ => unreachable!("checked above"),
+        }
     }
 
     /// Move a full page's block and dirty flag out of the entry; the leaf
     /// becomes `Base`. `None` unless the leaf is `Full`.
     pub(super) fn take_full(&mut self) -> Option<(Block, bool)> {
-        if self.entry.refs.is_some() || self.entry.block.is_none() {
+        if !matches!(self.entry.cached, CachedBlock::Full { .. }) {
             return None;
         }
         self.entry.bump();
-        let dirty = std::mem::take(&mut self.entry.dirty);
-        Some((self.entry.block.take().expect("checked above"), dirty))
+        match std::mem::take(&mut self.entry.cached) {
+            CachedBlock::Full { block, dirty } => Some((block, dirty)),
+            _ => unreachable!("checked above"),
+        }
     }
 
     /// Make the leaf `Full` with `block`, which holds its complete page.
     pub(super) fn set_full(&mut self, block: Block, dirty: bool) {
-        debug_assert!(self.entry.block.is_none());
+        debug_assert!(matches!(self.entry.cached, CachedBlock::None));
         self.entry.bump();
-        self.entry.block = Some(block);
-        self.entry.dirty = dirty;
+        self.entry.cached = CachedBlock::Full { block, dirty };
     }
 
     /// The full page, for a direct write. Does not bump the version: no hint
     /// depends on a full page's content.
     pub(super) fn full_mut(&mut self) -> Option<&mut Page> {
-        if self.entry.refs.is_some() {
-            return None;
+        match &mut self.entry.cached {
+            CachedBlock::Full { block, .. } => {
+                Some(zerocopy::FromBytes::mut_from_bytes(block.as_mut()).expect("a full page"))
+            }
+            CachedBlock::Mini(_) | CachedBlock::None => None,
         }
-        let block = self.entry.block.as_mut()?;
-        Some(zerocopy::FromBytes::mut_from_bytes(block.as_mut()).expect("a full page"))
     }
 
     pub(super) fn mark_dirty(&mut self) {
-        debug_assert!(self.entry.block.is_some() && self.entry.refs.is_none());
-        self.entry.dirty = true;
+        match &mut self.entry.cached {
+            CachedBlock::Full { dirty, .. } => *dirty = true,
+            _ => debug_assert!(false, "only a full page can be marked dirty"),
+        }
     }
 
     #[cfg(test)]
     pub(super) fn is_dirty(&self) -> bool {
-        self.entry.dirty
+        matches!(self.entry.cached, CachedBlock::Full { dirty: true, .. })
     }
 
     /// Move a mini-page's handles back into the entry.
     pub(super) fn put_mini(&mut self, mini: Option<Mini>) {
-        debug_assert!(self.entry.block.is_none());
-        if let Some(Mini { block, refs }) = mini {
-            self.entry.block = Some(block);
-            self.entry.refs = Some(refs);
+        debug_assert!(matches!(self.entry.cached, CachedBlock::None));
+        if let Some(mini) = mini {
+            self.entry.cached = CachedBlock::Mini(mini);
         }
     }
 }
@@ -298,9 +328,7 @@ impl LeafMap {
     pub(super) fn release_blocks(&mut self) {
         for entry in self.entries.iter() {
             let mut entry = entry.write();
-            entry.refs = None;
-            entry.dirty = false;
-            if let Some(block) = entry.block.take() {
+            if let Some(block) = entry.cached.take_block() {
                 self.circular_buffer.free(block);
             }
         }
@@ -338,13 +366,15 @@ impl LeafMap {
     /// Write a dirty full page back to the store and mark it clean. Nothing
     /// to do for a clean full page or any other residency.
     pub(super) fn write_back(&self, leaf: &mut LeafWrite<'_>) -> Result<(), TreeError> {
-        if !leaf.entry.dirty || leaf.entry.refs.is_some() {
+        let id = leaf.id;
+        let CachedBlock::Full { block, dirty } = &mut leaf.entry.cached else {
+            return Ok(());
+        };
+        if !*dirty {
             return Ok(());
         }
-        let id = leaf.id;
-        let block = leaf.entry.block.as_mut().expect("a dirty leaf is full");
         self.write_through(&mut [(id, block.as_mut())])?;
-        leaf.entry.dirty = false;
+        *dirty = false;
         Ok(())
     }
 
@@ -361,8 +391,8 @@ impl LeafMap {
     /// Whether `leaf`'s entry still holds the block that `victim` names.
     pub(super) fn holds(&self, leaf: &LeafWrite<'_>, victim: &Victim) -> bool {
         leaf.entry
-            .block
-            .as_ref()
+            .cached
+            .block()
             .is_some_and(|block| block.is(victim))
     }
 
@@ -382,7 +412,7 @@ impl LeafMap {
     pub(super) fn buffered(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.read().refs.is_some())
+            .filter(|entry| matches!(entry.read().cached, CachedBlock::Mini(_)))
             .count()
     }
 
@@ -683,7 +713,9 @@ impl LeafMap {
     pub(super) fn mini_copy(&self, id: LeafId) -> Option<Vec<u8>> {
         let leaf = self.read(id).ok()?;
         match leaf.residency() {
-            Residency::Mini { page, .. } => Some(zerocopy::IntoBytes::as_bytes(page).to_vec()),
+            Residency::Mini { page, .. } => {
+                Some(zerocopy::IntoBytes::as_bytes(page.page()).to_vec())
+            }
             Residency::Full(_) | Residency::Base => None,
         }
     }
