@@ -4,7 +4,7 @@ use super::leaf_map::{LeafWrite, Locked, Scratch, with_scratch};
 use super::maintain::has_clean_mini;
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::Kind;
-use bf_tree_mini_page::{LeafMut, WriteOutcome};
+use bf_tree_mini_page::{LeafMut, MiniPage, WriteOutcome};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError, RecordKind, RecordState};
 
@@ -227,18 +227,19 @@ impl Tree {
     ) -> Result<Option<(Vec<u8>, Split<'t>)>, TreeError> {
         let n = self.config.leaf_capacity;
         let clean = has_clean_mini(leaf);
-        let Some(mini) = leaf.take_mini() else {
+        let Some(mini_block) = leaf.take_mini() else {
             return Ok(None);
         };
         if clean {
-            self.leaves.circular_buffer.free(mini.block);
+            self.leaves.circular_buffer.free(mini_block);
             return Ok(None);
         }
         let result = (|| {
             let base = self.leaves.load_base(leaf, &mut scratch.page[..n])?;
+            let mini = MiniPage::from_block(&mini_block);
             let mut merge = LeafMut {
                 base,
-                mini: Some(mini.as_ref()),
+                mini: Some(mini),
             };
             if merge.merge_fits()? {
                 merge.merge_in_place()?;
@@ -250,7 +251,7 @@ impl Tree {
             let split = self.split_leaf(leaf.id(), scratch, |base, right| {
                 separator = LeafMut {
                     base,
-                    mini: Some(mini.as_ref()),
+                    mini: Some(mini),
                 }
                 .merge_split(right)?
                 .separator;
@@ -260,11 +261,11 @@ impl Tree {
         })();
         match result {
             Ok(split) => {
-                self.leaves.circular_buffer.free(mini.block);
+                self.leaves.circular_buffer.free(mini_block);
                 Ok(split)
             }
             Err(error) => {
-                leaf.put_mini(Some(mini));
+                leaf.put_mini(Some(mini_block));
                 Err(error)
             }
         }

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU8;
 
 use bf_tree_page::{Fence, Fences, Page, PageError, RecordState};
 
@@ -29,7 +30,6 @@ fn range_merges_base_and_mini_and_hides_absent_keys() {
 
     let mut mini_bytes = vec![0; 256];
     let mut mini = MiniPageMut::init(&mut mini_bytes);
-    let mut refs = RefBits::default();
     let records = [
         (&b"c"[..], RecordState::Insert(b"mini")),
         (b"d", RecordState::Delete),
@@ -38,13 +38,14 @@ fn range_merges_base_and_mini_and_hides_absent_keys() {
         (b"h", RecordState::Insert(b"new")),
     ];
     for (key, state) in records {
-        mini.apply(&mut refs, key, state).unwrap();
+        mini.apply(key, state).unwrap();
     }
 
-    let mini = MiniPageMut::from_bytes_mut(&mut mini_bytes);
     let leaf_ref = LeafRef {
         base: Page::validate_bytes(&mut base).unwrap(),
-        mini: Some(mini.as_ref()),
+        mini: Some(MiniPage::from_atomic(AtomicU8::from_mut_slice(
+            &mut mini_bytes,
+        ))),
     };
     let all: Vec<_> = leaf_ref
         .range(None, None)
@@ -89,17 +90,14 @@ fn merges_apply_dirty_records_and_drop_clean_ones() {
 
     let mut mini_bytes = vec![0; 256];
     let mut mini = MiniPageMut::init(&mut mini_bytes);
-    let mut refs = RefBits::default();
-    mini.apply(&mut refs, b"c", RecordState::Insert(b"new"))
-        .unwrap();
-    mini.apply(&mut refs, b"d", RecordState::Delete).unwrap();
-    mini.apply(&mut refs, b"e", RecordState::Cache(b"clean"))
-        .unwrap();
+    mini.apply(b"c", RecordState::Insert(b"new")).unwrap();
+    mini.apply(b"d", RecordState::Delete).unwrap();
+    mini.apply(b"e", RecordState::Cache(b"clean")).unwrap();
 
-    let mini = MiniPageMut::from_bytes_mut(&mut mini_bytes);
+    let mini = MiniPage::from_atomic(AtomicU8::from_mut_slice(&mut mini_bytes));
     let mut leaf_mut = LeafMut {
         base: Page::from_bytes_mut(&mut base),
-        mini: Some(mini.as_ref()),
+        mini: Some(mini),
     };
     assert_eq!(leaf_mut.merge_fits(), Ok(true));
     leaf_mut.merge_in_place().unwrap();
@@ -115,8 +113,6 @@ fn merges_apply_dirty_records_and_drop_clean_ones() {
 /// `[0x02; len]`, so the fences share no prefix: the worst case for fence
 /// bytes.
 fn key(index: usize, len: usize) -> Vec<u8> {
-    // [0x01, 0x80, ...] is above the lower fence and below the upper one; the
-    // counter fills the remaining bytes, so keys sort by index.
     let mut key = vec![0x01; len];
     key[1] = 0x80;
     let bytes = (index as u64).to_be_bytes();
@@ -155,7 +151,6 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
 
             let mut mini_bytes = vec![0; m];
             let mut mini = MiniPageMut::init(&mut mini_bytes);
-            let mut refs = RefBits::default();
             let new_value = vec![0xcc; v];
             let mut index = 0;
             loop {
@@ -167,10 +162,7 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
                     },
                     k,
                 );
-                if mini
-                    .apply(&mut refs, &key, RecordState::Insert(&new_value))
-                    .is_err()
-                {
+                if mini.apply(&key, RecordState::Insert(&new_value)).is_err() {
                     break;
                 }
                 oracle.insert(key, new_value.clone());
@@ -178,15 +170,14 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
             }
             assert!(index > 0, "the largest class holds a maximum record");
 
-            let mini = MiniPageMut::from_bytes_mut(&mut mini_bytes);
             let mut leaf_mut = LeafMut {
                 base: Page::from_bytes_mut(&mut base),
-                mini: Some(mini.as_ref()),
+                mini: Some(MiniPage::from_atomic(AtomicU8::from_mut_slice(
+                    &mut mini_bytes,
+                ))),
             };
             let mut right = vec![0; l];
             let mut all: Vec<_> = Vec::new();
-            // The base is full and the mini-page adds distinct records, so
-            // the merge must split.
             assert!(!leaf_mut.merge_fits().unwrap());
             {
                 let split = leaf_mut

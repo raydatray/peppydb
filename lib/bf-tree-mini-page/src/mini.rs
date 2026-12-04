@@ -1,11 +1,9 @@
 use std::sync::atomic::AtomicU8;
 
 use bf_tree_circular_buffer::Block;
-use bf_tree_page::{Page, PageError, RecordRef, RecordState, UpsertOutcome};
+use bf_tree_page::{Page, PageError, RecordRef, RecordState};
 
-use super::RefBits;
-
-/// Shared read view of an unfenced mini-page overlaying a base leaf.
+/// Shared read view of an unfenced mini-page backed by atomic bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct MiniPage<'a>(&'a Page);
 
@@ -48,33 +46,26 @@ impl<'a> MiniPage<'a> {
         self.0
     }
 
-    /// Look up `key` with one search and mark its reference bit on a hit.
-    /// An empty key is a `Miss`.
-    pub fn lookup_marking(self, refs: &RefBits, key: &[u8]) -> Lookup<'a> {
-        let Ok(Some(index)) = self.0.find_index(key) else {
+    /// Look up `key` with one search and set its slot's clock reference bit on
+    /// a hit. An empty key is a `Miss`.
+    pub fn lookup_marking(self, key: &[u8]) -> Lookup<'a> {
+        let Some(record) = self.0.get_marking(key) else {
             return Lookup::Miss;
         };
-        refs.mark(index);
-        match self.0.record_at(index).state {
+        match record.state {
             RecordState::Insert(value) | RecordState::Cache(value) => Lookup::Found(value),
             RecordState::Delete | RecordState::Phantom => Lookup::Absent,
         }
     }
 
     /// Rebuild into `dst`. With `discard_cold_clean`, `Cache` and `Phantom`
-    /// records whose bit is clear are dropped. The caller starts the copy with
-    /// clear bits. Panics if the kept records do not fit `dst`; callers copy
-    /// into a class at least as large as the content.
-    pub fn copy_into<'d>(
-        self,
-        refs: &RefBits,
-        dst: &'d mut [u8],
-        discard_cold_clean: bool,
-    ) -> MiniPageMut<'d> {
+    /// records whose reference bit is clear are dropped. The copy starts with
+    /// clear reference bits. Panics if the kept records do not fit `dst`.
+    pub fn copy_into<'d>(self, dst: &'d mut [u8], discard_cold_clean: bool) -> MiniPageMut<'d> {
         let copy = MiniPageMut::init(dst);
         let mut key = Vec::new();
-        for (index, record) in self.0.iter().enumerate() {
-            if discard_cold_clean && !record.state.kind().is_dirty() && !refs.is_set(index) {
+        for (record, referenced) in self.0.iter_marked() {
+            if discard_cold_clean && !record.state.kind().is_dirty() && !referenced {
                 continue;
             }
             key.clear();
@@ -95,18 +86,20 @@ impl<'a> MiniPage<'a> {
 }
 
 impl<'a> MiniPageMut<'a> {
-    /// Initialize an empty mini-page over `bytes`. Panics unless
-    /// `bytes.len()` is a legal page capacity, as every size class is.
+    /// Initialize an empty mini-page over `bytes`. Panics unless `bytes.len()`
+    /// is a legal page capacity, as every size class is.
     pub fn init(bytes: &'a mut [u8]) -> Self {
         Self(Page::init(bytes).expect("size classes are legal capacities"))
     }
 
-    pub fn from_bytes_mut(bytes: &'a mut [u8]) -> Self {
+    /// View mutable bytes that hold a mini-page.
+    pub fn from_bytes(bytes: &'a mut [u8]) -> Self {
         Self(Page::from_bytes_mut(bytes))
     }
 
+    /// View a circular-buffer block mutably as a mini-page.
     pub fn from_block(block: &'a mut Block) -> Self {
-        Self::from_bytes_mut(block.as_mut())
+        Self(Page::from_bytes_mut(block.as_mut()))
     }
 
     pub fn as_ref(&self) -> MiniPage<'_> {
@@ -122,7 +115,7 @@ impl<'a> MiniPageMut<'a> {
         self.0
     }
 
-    /// Insert or replace a record, keeping reference bit `i` with slot `i`.
+    /// Insert or replace a record.
     ///
     /// | Incoming | Nothing buffered | Dirty buffered | Clean buffered |
     /// | --- | --- | --- | --- |
@@ -133,12 +126,7 @@ impl<'a> MiniPageMut<'a> {
     /// A `Delete` of an unbuffered key leaves a tombstone, because the base
     /// page may hold the key. Returns `PageFull` or `RecordTooLarge` with the
     /// page unchanged; it never compacts or grows.
-    pub fn apply(
-        &mut self,
-        refs: &mut RefBits,
-        key: &[u8],
-        state: RecordState<'_>,
-    ) -> Result<Apply, PageError> {
+    pub fn apply(&mut self, key: &[u8], state: RecordState<'_>) -> Result<Apply, PageError> {
         if let Some(index) = self.0.find_index(key)?
             && self.0.record_at(index).state.kind().is_dirty()
             && !state.kind().is_dirty()
@@ -146,61 +134,12 @@ impl<'a> MiniPageMut<'a> {
             return Ok(Apply::SkippedDirty);
         }
 
-        let (outcome, index) = self.0.upsert_indexed(key, state)?;
-        if outcome == UpsertOutcome::Inserted {
-            refs.insert(index);
-        }
+        self.0.try_upsert(key, state)?;
         Ok(Apply::Applied)
     }
 
-    /// Pack the payloads; slot positions, and so reference bits, are kept.
+    /// Pack the payloads; slot positions and reference bits are preserved.
     pub fn compact(&mut self) -> usize {
         self.0.compact()
-    }
-}
-
-/// One mini-page's storage: its circular-buffer block and the reference
-/// bits beside it.
-#[derive(Debug)]
-pub struct Mini {
-    pub block: Block,
-    pub refs: Box<RefBits>,
-}
-
-impl Mini {
-    /// Initialize `block` as an empty mini-page.
-    pub fn new(mut block: Block) -> Self {
-        MiniPageMut::init(block.as_mut());
-        Self {
-            block,
-            refs: Box::default(),
-        }
-    }
-
-    pub fn as_ref(&self) -> MiniPage<'_> {
-        MiniPage::from_block(&self.block)
-    }
-
-    pub fn page(&self) -> &Page {
-        self.as_ref().page()
-    }
-
-    pub fn lookup_marking(&self, key: &[u8]) -> Lookup<'_> {
-        self.as_ref().lookup_marking(&self.refs, key)
-    }
-
-    pub fn apply(&mut self, key: &[u8], state: RecordState<'_>) -> Result<Apply, PageError> {
-        MiniPageMut::from_block(&mut self.block).apply(&mut self.refs, key, state)
-    }
-
-    pub fn compact(&mut self) -> usize {
-        MiniPageMut::from_block(&mut self.block).compact()
-    }
-
-    /// Copy into `dst`, as [`MiniPage::copy_into`], and clear its bits.
-    pub fn copy_into(&self, dst: &mut Mini, discard_cold_clean: bool) {
-        self.as_ref()
-            .copy_into(&self.refs, dst.block.as_mut(), discard_cold_clean);
-        dst.refs.clear();
     }
 }
