@@ -1,6 +1,6 @@
 use super::prefix::compressed_fixture;
 use super::*;
-use crate::split::{Merge, choose_split};
+use crate::merge::{Merge, choose_split};
 
 type Owned = (Vec<u8>, RecordKind, Option<Vec<u8>>);
 
@@ -420,7 +420,8 @@ fn merge_orders_pending_records_and_replaces_equal_keys() {
         fences,
         0,
         256,
-    );
+    )
+    .map(|(index, _)| index);
     assert_eq!(index, Some(3));
 }
 
