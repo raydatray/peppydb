@@ -330,20 +330,13 @@ fn each_check_rejects_its_targeted_corruption() {
 }
 
 #[test]
-fn validate_rejects_the_reserved_slot_bit() {
+fn validate_allows_ref_bit_on_mini_pages_and_rejects_on_fenced_pages() {
     // Bit 15 of `ref_and_value_len` is the high bit of slot byte 5.
     let mut unfenced = vec![0; 128];
-    Page::init(&mut unfenced)
-        .unwrap()
-        .try_insert(b"a", b"1")
-        .unwrap();
+    let page = Page::init(&mut unfenced).unwrap();
+    page.try_insert(b"a", b"1").unwrap();
+    assert!(page.get_marking(b"a").is_some());
     assert!(Page::validate_bytes(&mut unfenced).is_ok());
-    let mut image = unfenced.clone();
-    image[32 + 5] |= 0x80;
-    assert_eq!(
-        Page::validate_bytes(&mut image).err(),
-        Some(PageError::Corrupt("reserved slot bit is set"))
-    );
 
     // Finite fence slots (lower at 32, upper at 40) and records at 48 and 56.
     let mut valid = fenced_fixture();
@@ -351,7 +344,11 @@ fn validate_rejects_the_reserved_slot_bit() {
     for slot in [32, 40, 48, 56] {
         let mut image = valid.clone();
         image[slot + 5] |= 0x80;
-        assert_eq!(reason(&image), "reserved slot bit is set", "slot at {slot}");
+        assert_eq!(
+            reason(&image),
+            "ref bit is set on a fenced page",
+            "slot at {slot}"
+        );
     }
 }
 
