@@ -585,7 +585,7 @@ fn mixed_mutations_match_physical_and_logical_models() {
                 };
                 let flags = page.header().count_and_flags.get() | 0x2000;
                 page.header_mut().count_and_flags.set(flags);
-                page.as_mut_bytes()[8..32].fill(0xa5);
+                page.as_bytes_mut()[8..32].fill(0xa5);
                 let mut model = MutationModel::new(capacity, fences);
                 model.check(page);
                 let mut random = seed;
@@ -655,7 +655,7 @@ fn fenced_compaction_preserves_counts_above_255_and_mixed_states() {
         let page = Page::init_with_fences(&mut storage, fences).unwrap();
         let flags = page.header().count_and_flags.get() | 0x2000;
         page.header_mut().count_and_flags.set(flags);
-        page.as_mut_bytes()[8..32].fill(0xa5);
+        page.as_bytes_mut()[8..32].fill(0xa5);
         let mut model = MutationModel::new(4096, Some(fences));
         assert_eq!(model.prefix_len, key_prefix.len());
         for index in 0_u16..280 {
