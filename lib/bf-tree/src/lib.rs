@@ -485,7 +485,7 @@ impl Tree {
             };
             match leaf.residency() {
                 // A split's right guard drops before the left guard.
-                Residency::Mini { .. } => {
+                Residency::Mini(_) => {
                     with_scratch(|scratch| self.merge_leaf(&mut leaf, scratch).map(drop))?;
                 }
                 Residency::Full(_) => self.leaves.write_back(&mut leaf)?,

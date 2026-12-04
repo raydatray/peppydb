@@ -12,8 +12,7 @@
 use super::leaf_map::{LeafWrite, Locked, Residency, Scratch, with_scratch};
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::{Claim, Kind, Victim};
-use bf_tree_mini_page::Mini;
-use bf_tree_mini_page::WriteOutcome;
+use bf_tree_mini_page::{MiniPage, WriteOutcome};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::RecordState;
 
@@ -186,10 +185,10 @@ impl Tree {
         match leaf.residency() {
             Residency::Full(_) => return Ok(Promotion::Promoted),
             // Check before merging: a merge without a page to keep is wasted.
-            Residency::Mini { .. } if !buffer.has_room(n) => return Ok(Promotion::NoRoom),
+            Residency::Mini(_) if !buffer.has_room(n) => return Ok(Promotion::NoRoom),
             // The merged left page is left in scratch; a split's right guard
             // drops here.
-            Residency::Mini { .. } => drop(self.merge_keeping_page(leaf, scratch)?),
+            Residency::Mini(_) => drop(self.merge_keeping_page(leaf, scratch)?),
             Residency::Base => {
                 self.leaves.load_base(leaf, &mut scratch.page[..n])?;
             }
@@ -253,8 +252,8 @@ impl Tree {
             buffer.unclaim(victim);
             return false;
         }
-        let mini = leaf.take_mini().expect("a clean mini-page");
-        buffer.free(mini.block);
+        let block = leaf.take_mini().expect("a clean mini-page");
+        buffer.free(block);
         drop(leaf);
         buffer.retire(victim);
         true
@@ -284,18 +283,17 @@ impl Tree {
             }
             return;
         }
-        let Some(mini) = leaf.take_mini() else {
+        let Some(old) = leaf.take_mini() else {
             return;
         };
-        let size = mini.block.as_ref().len();
-        let Some(block) = buffer.alloc(size, Kind::Mini, leaf.id()) else {
-            leaf.put_mini(Some(mini));
+        let size = old.as_ref().len();
+        let Some(mut fresh) = buffer.alloc(size, Kind::Mini, leaf.id()) else {
+            leaf.put_mini(Some(old));
             return;
         };
-        let mut fresh = Mini::new(block);
-        mini.copy_into(&mut fresh, true);
+        MiniPage::from_block(&old).copy_into(fresh.as_mut(), true);
         leaf.put_mini(Some(fresh));
-        buffer.free(mini.block);
+        buffer.free(old);
     }
 }
 
@@ -303,7 +301,7 @@ impl Tree {
 /// that only repeats the base page, so freeing it loses nothing.
 pub(super) fn has_clean_mini(leaf: &impl Locked) -> bool {
     match leaf.residency() {
-        Residency::Mini { page, .. } => page.dirty().next().is_none(),
+        Residency::Mini(mini) => mini.dirty().next().is_none(),
         Residency::Full(_) | Residency::Base => false,
     }
 }

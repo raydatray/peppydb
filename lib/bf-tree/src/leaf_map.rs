@@ -2,7 +2,9 @@ use std::cell::RefCell;
 
 use super::{TreeConfig, TreeError};
 use bf_tree_circular_buffer::{Block, CircularBuffer, Victim};
-use bf_tree_mini_page::{BufferError, Mini, MiniPage, RefBits, SizeClasses, WriteOutcome};
+#[cfg(test)]
+use bf_tree_mini_page::MiniPageMut;
+use bf_tree_mini_page::{BufferError, MiniPage, SizeClasses, WriteOutcome};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError};
 use bf_tree_store::{PageNumber, PageStore};
@@ -59,7 +61,7 @@ pub(super) struct LeafMap {
 enum CachedBlock {
     #[default]
     None,
-    Mini(Mini),
+    Mini(Block),
     Full {
         block: Block,
         dirty: bool,
@@ -70,16 +72,14 @@ impl CachedBlock {
     fn block(&self) -> Option<&Block> {
         match self {
             Self::None => None,
-            Self::Mini(mini) => Some(&mini.block),
-            Self::Full { block, .. } => Some(block),
+            Self::Mini(block) | Self::Full { block, .. } => Some(block),
         }
     }
 
-    fn take_block(&mut self) -> Option<Block> {
+    fn take(&mut self) -> Option<Block> {
         match std::mem::take(self) {
             Self::None => None,
-            Self::Mini(mini) => Some(mini.block),
-            Self::Full { block, .. } => Some(block),
+            Self::Mini(block) | Self::Full { block, .. } => Some(block),
         }
     }
 }
@@ -100,10 +100,7 @@ pub(super) struct LeafEntry {
 /// What a leaf holds in memory besides its base page in the store.
 pub(super) enum Residency<'e> {
     Base,
-    Mini {
-        page: MiniPage<'e>,
-        refs: &'e RefBits,
-    },
+    Mini(MiniPage<'e>),
     /// The circular buffer holds the complete leaf; it answers every key in
     /// the leaf's range.
     Full(&'e Page),
@@ -112,10 +109,7 @@ pub(super) enum Residency<'e> {
 impl LeafEntry {
     fn residency(&self) -> Residency<'_> {
         match &self.cached {
-            CachedBlock::Mini(mini) => Residency::Mini {
-                page: mini.as_ref(),
-                refs: &mini.refs,
-            },
+            CachedBlock::Mini(block) => Residency::Mini(MiniPage::from_block(block)),
             CachedBlock::Full { block, .. } => {
                 Residency::Full(Page::from_atomic(block.as_atomic_bytes()))
             }
@@ -187,17 +181,14 @@ impl Locked for LeafWrite<'_> {
 }
 
 impl LeafWrite<'_> {
-    /// Move the mini-page's two handles out of the entry; no bytes move.
+    /// Move the mini-page's block out of the entry; no bytes move.
     /// Bumps the version: whatever goes back may be a different block.
     /// A full page is left in place, and `None` returned.
-    pub(super) fn take_mini(&mut self) -> Option<Mini> {
+    pub(super) fn take_mini(&mut self) -> Option<Block> {
         self.entry.bump();
-        if !matches!(self.entry.cached, CachedBlock::Mini(_)) {
-            return None;
-        }
-        match std::mem::take(&mut self.entry.cached) {
-            CachedBlock::Mini(mini) => Some(mini),
-            _ => unreachable!("checked above"),
+        match self.entry.cached {
+            CachedBlock::Mini(_) => self.entry.cached.take(),
+            CachedBlock::Full { .. } | CachedBlock::None => None,
         }
     }
 
@@ -242,11 +233,11 @@ impl LeafWrite<'_> {
         matches!(self.entry.cached, CachedBlock::Full { dirty: true, .. })
     }
 
-    /// Move a mini-page's handles back into the entry.
-    pub(super) fn put_mini(&mut self, mini: Option<Mini>) {
+    /// Move a mini-page's block back into the entry.
+    pub(super) fn put_mini(&mut self, mini: Option<Block>) {
         debug_assert!(matches!(self.entry.cached, CachedBlock::None));
-        if let Some(mini) = mini {
-            self.entry.cached = CachedBlock::Mini(mini);
+        if let Some(block) = mini {
+            self.entry.cached = CachedBlock::Mini(block);
         }
     }
 }
@@ -326,7 +317,7 @@ impl LeafMap {
     pub(super) fn release_blocks(&mut self) {
         for entry in self.entries.iter() {
             let mut entry = entry.write();
-            if let Some(block) = entry.cached.take_block() {
+            if let Some(block) = entry.cached.take() {
                 self.circular_buffer.free(block);
             }
         }
@@ -683,8 +674,8 @@ impl LeafMap {
         records: &[(&[u8], bf_tree_page::RecordState<'_>)],
     ) -> Result<(), TreeError> {
         let mut leaf = self.write(id)?;
-        let mut mini = match leaf.take_mini() {
-            Some(mini) => mini,
+        let mut block = match leaf.take_mini() {
+            Some(block) => block,
             None => {
                 let bytes: usize = records
                     .iter()
@@ -694,17 +685,19 @@ impl LeafMap {
                     .classes
                     .smallest_for(bytes)
                     .ok_or(TreeError::Page(PageError::RecordTooLarge))?;
-                let block = self
+                let mut block = self
                     .circular_buffer
                     .alloc(class, bf_tree_circular_buffer::Kind::Mini, id)
                     .ok_or(TreeError::InvalidConfig("circular buffer full"))?;
-                Mini::new(block)
+                MiniPageMut::init(block.as_mut());
+                block
             }
         };
+        let mut mini = MiniPageMut::from_block(&mut block);
         let applied = records
             .iter()
             .try_for_each(|(key, state)| mini.apply(key, *state).map(drop));
-        leaf.put_mini(Some(mini));
+        leaf.put_mini(Some(block));
         Ok(applied?)
     }
 
@@ -712,7 +705,7 @@ impl LeafMap {
     pub(super) fn mini_copy(&self, id: LeafId) -> Option<Vec<u8>> {
         let leaf = self.read(id).ok()?;
         match leaf.residency() {
-            Residency::Mini { page, .. } => Some(Self::copy_page_bytes(page.page())),
+            Residency::Mini(mini) => Some(Self::copy_page_bytes(mini.page())),
             Residency::Full(_) | Residency::Base => None,
         }
     }

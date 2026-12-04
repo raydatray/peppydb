@@ -36,7 +36,7 @@ impl Tree {
         let noted = self.note(&leaf);
         // The mini-page answers first; the base page only on a miss.
         let buffered = match leaf.residency() {
-            Residency::Mini { page, refs } => match page.lookup_marking(refs, key) {
+            Residency::Mini(mini) => match mini.lookup_marking(key) {
                 Lookup::Found(value) => Some(Some(value)),
                 Lookup::Absent => Some(None),
                 Lookup::Miss => None,
