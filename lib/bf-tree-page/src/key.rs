@@ -61,6 +61,22 @@ impl<'p> KeyRef<'p> {
     pub fn to_vec(self) -> Vec<u8> {
         [self.prefix, self.suffix].concat()
     }
+
+    /// Drop the first `omitted` bytes without allocating.
+    pub(crate) fn skip(self, omitted: usize) -> Self {
+        if omitted <= self.prefix.len() {
+            Self::new(&self.prefix[omitted..], self.suffix)
+        } else {
+            Self::new(b"", &self.suffix[omitted - self.prefix.len()..])
+        }
+    }
+
+    /// Copy all logical bytes into `dst`, whose length must equal `self.len()`.
+    pub(crate) fn copy_into(self, dst: &mut [u8]) {
+        let p = self.prefix.len();
+        dst[..p].copy_from_slice(self.prefix);
+        dst[p..].copy_from_slice(self.suffix);
+    }
 }
 
 /// Lexicographic order of two byte strings. When the common length is at
@@ -82,7 +98,7 @@ pub(crate) fn cmp_short(a: &[u8], b: &[u8]) -> Ordering {
 /// order: at the first differing byte either both bytes are real, or the
 /// padded one ends a shorter string that is a prefix of the other.
 #[inline]
-pub(crate) fn padded_word(bytes: &[u8]) -> u64 {
+fn padded_word(bytes: &[u8]) -> u64 {
     let mut word = [0; 8];
     word[..bytes.len()].copy_from_slice(bytes);
     u64::from_be_bytes(word)
