@@ -26,12 +26,29 @@ impl Page {
         self.search(key).ok().map(|index| self.record_at(index))
     }
 
+    /// Look up `key` on a mini-page and set its slot's clock reference bit on a
+    /// hit. An empty key or miss returns `None`.
+    pub fn get_marking(&self, key: &[u8]) -> Option<RecordRef<'_>> {
+        if key.is_empty() {
+            return None;
+        }
+        let index = self.search(key).ok()?;
+        self.mark_ref(self.record_start() + index);
+        Some(self.record_at(index))
+    }
+
     /// Borrow all record states in lexicographic key order without allocation.
     pub fn iter(&self) -> Iter<'_> {
         Iter {
             page: self,
             indices: 0..self.len(),
         }
+    }
+
+    /// Borrow all records in key order alongside each slot's clock reference bit.
+    pub fn iter_marked(&self) -> impl Iterator<Item = (RecordRef<'_>, bool)> + '_ {
+        let start = self.record_start();
+        (0..self.len()).map(move |index| (self.record_at(index), self.is_referenced(start + index)))
     }
 
     /// Borrow records in `[start, end)` using two lower-bound searches.

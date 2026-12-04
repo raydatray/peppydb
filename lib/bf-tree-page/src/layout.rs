@@ -29,11 +29,15 @@ pub(super) const KIND_SHIFT: u32 = 14;
 const KEY_LEN_MASK: u16 = (1 << KIND_SHIFT) - 1;
 pub(super) const MAX_KEY_LEN: usize = KEY_LEN_MASK as usize;
 
-/// Bit 15 of `ref_and_value_len` once held a reference bit. It is reserved and
-/// always zero; reference bits live beside mini-pages in `RefBits`.
-pub(super) const RESERVED_BIT: u16 = 1 << 15;
-const VALUE_LEN_MASK: u16 = RESERVED_BIT - 1;
+/// Bit 15 of `ref_and_value_len` is the clock reference bit on mini-pages
+/// (always zero on fenced base pages).
+pub(super) const REF_BIT: u16 = 1 << 15;
+const VALUE_LEN_MASK: u16 = REF_BIT - 1;
 pub(super) const MAX_VALUE_LEN: usize = VALUE_LEN_MASK as usize;
+
+/// Byte offset within an 8-byte `Slot` holding `REF_BIT` (bit 7 of byte 5).
+const REF_BYTE_OFFSET: usize = 5;
+const REF_BYTE_MASK: u8 = 0x80;
 
 /// Page header at bytes `0..HEADER_BYTES`.
 #[derive(Debug, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
@@ -138,13 +142,15 @@ impl Slot {
             .set(kind.key_word(self.kind_and_key_len.get() & KEY_LEN_MASK));
     }
 
+    /// Update the value length while preserving the slot's reference bit.
     pub(super) fn set_value_len(&mut self, length: u16) {
-        self.ref_and_value_len.set(length);
+        let ref_bit = self.ref_and_value_len.get() & REF_BIT;
+        self.ref_and_value_len.set(ref_bit | length);
     }
 
-    /// Whether the reserved bit is set, which no page operation does.
-    pub(super) fn reserved_bit(&self) -> bool {
-        self.ref_and_value_len.get() & RESERVED_BIT != 0
+    /// Whether the clock reference bit is set.
+    pub(super) fn ref_bit(&self) -> bool {
+        self.ref_and_value_len.get() & REF_BIT != 0
     }
 }
 
@@ -153,9 +159,9 @@ impl Slot {
 /// payloads. It is the base type for base leaf pages, full-page caches, and
 /// mini-pages. Any buffer alignment works.
 ///
-/// Backing the view with `[AtomicU8]` prepares the slot directory for
-/// concurrent reader bit updates under a shared leaf lock while header and
-/// payload regions stay read-only.
+/// Backing the view with `[AtomicU8]` makes concurrent reader updates to slot
+/// bit 15 (`ref_bit`, via [`Page::get_marking`]) sound under a shared leaf lock
+/// while header and payload regions stay read-only.
 #[repr(transparent)]
 pub struct Page([AtomicU8]);
 
@@ -246,6 +252,21 @@ impl Page {
             self.0[start].load(Ordering::Relaxed),
             self.0[start + 1].load(Ordering::Relaxed),
         ]
+    }
+
+    /// Set the clock reference bit on slot `index` (counting fences).
+    /// Reads first so repeated hits avoid dirtying the cache line.
+    pub(super) fn mark_ref(&self, index: usize) {
+        let byte = &self.0[HEADER_BYTES + index * SLOT_BYTES + REF_BYTE_OFFSET];
+        if byte.load(Ordering::Relaxed) & REF_BYTE_MASK == 0 {
+            byte.fetch_or(REF_BYTE_MASK, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the clock reference bit is set on slot `index` (counting fences).
+    pub(super) fn is_referenced(&self, index: usize) -> bool {
+        let byte = &self.0[HEADER_BYTES + index * SLOT_BYTES + REF_BYTE_OFFSET];
+        byte.load(Ordering::Relaxed) & REF_BYTE_MASK != 0
     }
 
     /// Borrow the active slot directory mutably under `&mut self`.

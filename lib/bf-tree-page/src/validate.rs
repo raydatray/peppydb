@@ -62,6 +62,7 @@ impl Page {
         let prefix_len = page.prefix_len();
         let mut payloads = Vec::with_capacity(count);
         let record_start = page.record_start();
+        let is_fenced = record_start != 0;
 
         for index in 0..count {
             let slot = page.slot(index);
@@ -97,8 +98,8 @@ impl Page {
                 return Err(corrupt("payload outside the payload area"));
             }
 
-            if slot.reserved_bit() {
-                return Err(corrupt("reserved slot bit is set"));
+            if is_fenced && slot.ref_bit() {
+                return Err(corrupt("ref bit is set on a fenced page"));
             }
 
             if !is_fence {
