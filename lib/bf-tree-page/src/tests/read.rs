@@ -412,3 +412,29 @@ fn a_routed_lookup_outside_the_fences_panics_in_debug_builds() {
     .unwrap();
     let _ = page.get_routed(b"z");
 }
+
+#[test]
+fn concurrent_get_marking_is_data_race_free() {
+    let mut bytes = vec![0; 512];
+    let page = Page::init(&mut bytes).unwrap();
+    for i in 0..16u8 {
+        page.try_insert_record(&[b'k', i], RecordState::Cache(&[i; 8]))
+            .unwrap();
+    }
+    let page: &Page = page;
+    std::thread::scope(|scope| {
+        for thread in 0..4u8 {
+            scope.spawn(move || {
+                for i in 0..16u8 {
+                    let key = [b'k', (i + thread) % 16];
+                    let rec = page.get_marking(&key).unwrap();
+                    assert_eq!(rec.state, RecordState::Cache(&[key[1]; 8]));
+                }
+                for (rec, _) in page.iter_marked() {
+                    assert_eq!(rec.key.len(), 2);
+                }
+            });
+        }
+    });
+    assert!(page.iter_marked().all(|(_, marked)| marked));
+}
