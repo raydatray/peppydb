@@ -36,7 +36,7 @@ fn base(capacity: usize, lower: &[u8], upper: &[u8], keys: &[&[u8]]) -> Vec<u8> 
 #[test]
 fn deletes_remove_base_keys_and_ignore_missing_ones() {
     let mut bytes = base(256, b"a", b"z", &[b"b", b"d", b"f"]);
-    let page = Page::mut_from_bytes(&mut bytes).unwrap();
+    let page = Page::from_bytes_mut(&mut bytes);
     let batch = [
         live(b"c", b"new"),
         dead(b"d"),
@@ -54,17 +54,17 @@ fn deletes_remove_base_keys_and_ignore_missing_ones() {
             (b"f".to_vec(), b"new".to_vec()),
         ]
     );
-    Page::validate(&bytes).unwrap();
+    Page::validate_bytes(&mut bytes).unwrap();
 }
 
 #[test]
 fn an_empty_batch_changes_nothing() {
     let mut bytes = base(256, b"a", b"z", &[b"b", b"d"]);
-    let page = Page::mut_from_bytes(&mut bytes).unwrap();
+    let page = Page::from_bytes_mut(&mut bytes);
     // Leave a hole, which a rebuild would pack.
     page.try_upsert(b"b", RecordState::Insert(b"x")).unwrap();
     let before = bytes.clone();
-    let page = Page::mut_from_bytes(&mut bytes).unwrap();
+    let page = Page::from_bytes_mut(&mut bytes);
     page.merge_batch_in_place([].into_iter()).unwrap();
     assert_eq!(bytes, before);
 }
@@ -93,7 +93,7 @@ fn invalid_batches_are_rejected_with_both_buffers_unchanged() {
         ),
     ];
     for (batch, error) in cases {
-        let page = Page::mut_from_bytes(&mut bytes).unwrap();
+        let page = Page::from_bytes_mut(&mut bytes);
         assert_eq!(page.merge_batch_fits(batch.iter().copied()), Err(error));
         assert_eq!(page.merge_batch_in_place(batch.iter().copied()), Err(error));
         let mut right = [0xa5; 256];
@@ -120,7 +120,7 @@ fn a_batch_that_does_not_fit_in_place_is_page_full_and_splits() {
     let before = bytes.clone();
     let value = [b'v'; 24];
     let batch = [live(b"d", &value), live(b"e", &value), live(b"f", &value)];
-    let page = Page::mut_from_bytes(&mut bytes).unwrap();
+    let page = Page::from_bytes_mut(&mut bytes);
     assert_eq!(page.merge_batch_fits(batch.iter().copied()), Ok(false));
     assert_eq!(
         page.merge_batch_in_place(batch.iter().copied()),
@@ -128,7 +128,7 @@ fn a_batch_that_does_not_fit_in_place_is_page_full_and_splits() {
     );
     assert_eq!(bytes, before);
 
-    let page = Page::mut_from_bytes(&mut bytes).unwrap();
+    let page = Page::from_bytes_mut(&mut bytes);
     let mut right = vec![0; 128];
     let split = page
         .merge_batch_split(&mut right, batch.iter().copied())
@@ -146,7 +146,7 @@ fn a_batch_that_does_not_fit_in_place_is_page_full_and_splits() {
         left_fences.upper,
         Fence::Key(KeyRef::from(separator.as_slice()))
     );
-    let right_page = Page::validate(&right).unwrap();
+    let right_page = Page::validate_bytes(&mut right).unwrap();
     let right_fences = right_page.fences().unwrap();
     assert_eq!(
         right_fences.lower,
@@ -156,7 +156,7 @@ fn a_batch_that_does_not_fit_in_place_is_page_full_and_splits() {
         right_fences.upper,
         Fence::Key(KeyRef::from(b"z".as_slice()))
     );
-    Page::validate(&bytes).unwrap();
+    Page::validate_bytes(&mut bytes).unwrap();
 }
 
 /// Random base pages and batches against a map: whenever the batch fits,
@@ -172,7 +172,8 @@ fn merges_agree_with_a_map() {
         seed % bound
     };
 
-    for round in 0..500 {
+    let rounds = if cfg!(miri) { 10 } else { 500 };
+    for round in 0..rounds {
         let capacity = [128, 256, 512][round % 3];
         let lower = b"k".to_vec();
         let upper = b"kz".to_vec();
@@ -220,7 +221,7 @@ fn merges_agree_with_a_map() {
         }
         let expected: Vec<_> = oracle.into_iter().collect();
 
-        let page = Page::mut_from_bytes(&mut bytes).unwrap();
+        let page = Page::from_bytes_mut(&mut bytes);
         let fits = page.merge_batch_fits(batch.iter().copied()).unwrap();
         if fits {
             page.merge_batch_in_place(batch.iter().copied()).unwrap();
@@ -231,7 +232,7 @@ fn merges_agree_with_a_map() {
                 .map(|(key, value)| 8 + key.len() - 1 + value.len())
                 .sum();
             assert_eq!(page.capacity() - page.free_bytes(), fence_bytes + records);
-            Page::validate(&bytes).unwrap();
+            Page::validate_bytes(&mut bytes).unwrap();
         } else {
             let mut right = vec![0; capacity];
             match page.merge_batch_split(&mut right, batch.iter().copied()) {
@@ -239,8 +240,8 @@ fn merges_agree_with_a_map() {
                     let mut all = contents(page);
                     all.extend(contents(split.right));
                     assert_eq!(all, expected, "round {round}");
-                    Page::validate(&bytes).unwrap();
-                    Page::validate(&right).unwrap();
+                    Page::validate_bytes(&mut bytes).unwrap();
+                    Page::validate_bytes(&mut right).unwrap();
                 }
                 // Small pages with few large records may not split; nothing
                 // may change then.

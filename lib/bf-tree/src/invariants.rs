@@ -128,13 +128,13 @@ impl<'t> Checker<'t> {
             return Err(InvariantError::UnevenDepth(id));
         }
 
-        let bytes = self
+        let mut bytes = self
             .tree
             .leaves
             .page_copy(id)
             .map_err(|_| InvariantError::Dangling(ChildRef::Leaf(id)))?;
-        let page =
-            Page::validate(&bytes).map_err(|_| InvariantError::Dangling(ChildRef::Leaf(id)))?;
+        let page = Page::validate_bytes(&mut bytes)
+            .map_err(|_| InvariantError::Dangling(ChildRef::Leaf(id)))?;
         if page.fences() != Some(interval) {
             return Err(InvariantError::FenceMismatch(id));
         }
@@ -159,9 +159,9 @@ impl<'t> Checker<'t> {
 
         // A mini-page must be a valid unfenced page with a class capacity and
         // every key inside the leaf's fences.
-        if let Some(mini) = self.tree.leaves.mini_copy(id) {
+        if let Some(mut mini) = self.tree.leaves.mini_copy(id) {
             let classes = &self.tree.leaves.classes;
-            let valid = Page::validate(&mini).is_ok_and(|mini| {
+            let valid = Page::validate_bytes(&mut mini).is_ok_and(|mini| {
                 mini.fences().is_none()
                     && classes.as_slice().contains(&mini.capacity())
                     && mini.iter().all(|record| in_range(record.key))

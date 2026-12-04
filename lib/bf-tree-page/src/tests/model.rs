@@ -97,8 +97,18 @@ fn model_insert(page: &mut Page, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, key: &[
 fn deterministic_sequences_match_ordered_map() {
     // Powers of two, upstream's default mini-page sizes that are not
     // powers of two, and 4032, the largest such supported capacity.
-    for capacity in [64, 128, 256, 448, 512, 832, 1024, 1600, 2048, 4032, 4096] {
-        let count = (capacity / 10 + 16).min(420);
+    let capacities: &[usize] = if cfg!(miri) {
+        &[64]
+    } else {
+        &[64, 128, 256, 448, 512, 832, 1024, 1600, 2048, 4032, 4096]
+    };
+    let orders = if cfg!(miri) { 1 } else { 3 };
+    for &capacity in capacities {
+        let count = if cfg!(miri) {
+            4
+        } else {
+            (capacity / 10 + 16).min(420)
+        };
         let mut keys: Vec<_> = (0..count as u16)
             .map(|index| index.to_be_bytes().to_vec())
             .collect();
@@ -110,7 +120,7 @@ fn deterministic_sequences_match_ordered_map() {
             b"\xff".to_vec(),
         ]);
         keys.sort();
-        for order in 0..3 {
+        for order in 0..orders {
             let mut indices: Vec<_> = (0..keys.len()).collect();
             match order {
                 0 => {}
@@ -119,7 +129,8 @@ fn deterministic_sequences_match_ordered_map() {
                     indices.sort_unstable_by_key(|&index| (index as u32).wrapping_mul(0x9e37_79b9))
                 }
             }
-            for profile in 0..2 {
+            let profiles_n = if cfg!(miri) { 1 } else { 2 };
+            for profile in 0..profiles_n {
                 let mut storage = vec![0xa5; capacity];
                 let page = Page::init(&mut storage).unwrap();
                 let mut model = BTreeMap::new();
@@ -555,17 +566,30 @@ fn mixed_mutations_match_physical_and_logical_models() {
         b"z".to_vec(),
         b"\xff".to_vec(),
     ]);
-    for capacity in [64, 128, 256, 448, 512, 832, 1024, 1600, 2048, 4032, 4096] {
-        for fences in profiles {
-            for seed in [1_u64, 0xfeed_beef] {
+    let (capacities, seeds, steps): (&[usize], &[u64], usize) = if cfg!(miri) {
+        (&[128], &[1_u64], 6)
+    } else {
+        (
+            &[64, 128, 256, 448, 512, 832, 1024, 1600, 2048, 4032, 4096],
+            &[1_u64, 0xfeed_beef],
+            384,
+        )
+    };
+    let profiles_slice = if cfg!(miri) {
+        &profiles[..1]
+    } else {
+        &profiles[..]
+    };
+    for &capacity in capacities {
+        for &fences in profiles_slice {
+            for &seed in seeds {
                 let mut storage = vec![0xcc; capacity + 1];
                 let page = match fences {
                     None => Page::init(&mut storage[1..]).unwrap(),
                     Some(fences) => Page::init_with_fences(&mut storage[1..], fences).unwrap(),
                 };
-                page.header
-                    .count_and_flags
-                    .set(page.header.count_and_flags.get() | 0x2000);
+                let flags = page.header().count_and_flags.get() | 0x2000;
+                page.header_mut().count_and_flags.set(flags);
                 page.as_mut_bytes()[8..32].fill(0xa5);
                 let mut model = MutationModel::new(capacity, fences);
                 model.check(page);
@@ -576,7 +600,7 @@ fn mixed_mutations_match_physical_and_logical_models() {
                         .wrapping_add(1442695040888963407);
                     (random >> 32) as usize
                 };
-                for step in 0..384 {
+                for step in 0..steps {
                     let key = &keys[next() % keys.len()];
                     let length = [0, 1, 2, 3, 7, 23, 31, capacity / 4, capacity][next() % 9];
                     let value: Vec<_> = (0..length).map(|index| (index ^ step) as u8).collect();
@@ -610,6 +634,7 @@ fn mixed_mutations_match_physical_and_logical_models() {
     }
 }
 
+#[cfg(not(miri))]
 #[test]
 fn fenced_compaction_preserves_counts_above_255_and_mixed_states() {
     let profiles: [(Fences<&[u8]>, &[u8]); 2] = [
@@ -633,9 +658,8 @@ fn fenced_compaction_preserves_counts_above_255_and_mixed_states() {
         let key = |index: u16| [key_prefix, &index.to_be_bytes()].concat();
         let mut storage = [0; 4096];
         let page = Page::init_with_fences(&mut storage, fences).unwrap();
-        page.header
-            .count_and_flags
-            .set(page.header.count_and_flags.get() | 0x2000);
+        let flags = page.header().count_and_flags.get() | 0x2000;
+        page.header_mut().count_and_flags.set(flags);
         page.as_mut_bytes()[8..32].fill(0xa5);
         let mut model = MutationModel::new(4096, Some(fences));
         assert_eq!(model.prefix_len, key_prefix.len());

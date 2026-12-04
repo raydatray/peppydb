@@ -61,7 +61,7 @@ pub(super) fn compressed_fixture<'s>(
     storage[4..6].copy_from_slice(&(gap as u16).to_le_bytes());
     storage[6..8].copy_from_slice(&(prefix_len as u16).to_le_bytes());
     storage[24..28].fill(0xff); // no leaf stamp
-    Page::mut_from_bytes(storage).unwrap()
+    Page::from_bytes_mut(storage)
 }
 
 #[test]
@@ -145,6 +145,7 @@ fn worked_example_reads_logical_keys_at_every_stored_prefix_length() {
     }
 }
 
+#[cfg(not(miri))]
 #[test]
 fn prefix_classified_search_matches_full_key_ordering() {
     let lower = b"pre".as_slice();
@@ -351,6 +352,7 @@ fn record_size_counts_physical_suffixes_and_compressed_fences() {
     );
 }
 
+#[cfg(not(miri))]
 #[test]
 fn upsert_transitions_on_compressed_pages_preserve_holes() {
     let states = |value| {
@@ -453,9 +455,8 @@ fn record_equal_to_the_prefix_uses_a_zero_byte_payload() {
 fn removing_every_record_preserves_fences_and_the_stored_prefix() {
     let mut storage = [0; 256];
     let page = compressed_fixture(&mut storage, b"key/a", b"key/z", 4, &[]);
-    page.header
-        .count_and_flags
-        .set(page.header.count_and_flags.get() | 0x2000);
+    let flags = page.header().count_and_flags.get() | 0x2000;
+    page.header_mut().count_and_flags.set(flags);
     page.as_mut_bytes()[16..32].fill(0xa5);
     let metadata = page.as_bytes()[6..32].to_vec();
     let empty_free = page.free_bytes();

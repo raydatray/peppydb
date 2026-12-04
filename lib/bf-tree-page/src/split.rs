@@ -1,8 +1,6 @@
 use std::fmt::Debug;
 use std::iter::{FusedIterator, Peekable};
 
-use zerocopy::{FromBytes, IntoBytes};
-
 use super::layout::{HEADER_BYTES, SLOT_BYTES};
 use super::{Fence, Fences, KeyRef, Page, PageError, RecordRef};
 
@@ -86,10 +84,10 @@ impl Page {
         images: SplitImages,
     ) -> LeafSplit<'r> {
         let capacity = self.capacity();
-        self.as_mut_bytes()
+        self.as_bytes_mut()
             .copy_from_slice(&images.left[..capacity]);
         right_storage.copy_from_slice(&images.right[..capacity]);
-        let right = Page::mut_from_bytes(right_storage).expect("capacity holds the header");
+        let right = Page::from_bytes_mut(right_storage);
 
         LeafSplit {
             separator: images.separator,
@@ -113,8 +111,10 @@ impl Page {
                 .expect("selection budgeted every record");
         }
 
-        page.header.write_seq.set(self.header.write_seq.get());
-        page.header.leaf.set(self.header.leaf.get());
+        let src = self.header();
+        let dst = page.header_mut();
+        dst.write_seq.set(src.write_seq.get());
+        dst.leaf.set(src.leaf.get());
     }
 }
 

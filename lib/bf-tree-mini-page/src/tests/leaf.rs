@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use bf_tree_page::{Fence, Fences, Page, PageError, RecordState};
-use zerocopy::FromBytes;
 
 use super::*;
 
@@ -18,7 +17,7 @@ fn fenced(capacity: usize, lower: &[u8], upper: &[u8]) -> Vec<u8> {
 #[test]
 fn range_merges_base_and_mini_and_hides_absent_keys() {
     let mut base = fenced(512, b"a", b"z");
-    let page = Page::mut_from_bytes(&mut base).unwrap();
+    let page = Page::from_bytes_mut(&mut base);
     for (key, value) in [
         (&b"b"[..], &b"base"[..]),
         (b"d", b"base"),
@@ -42,9 +41,10 @@ fn range_merges_base_and_mini_and_hides_absent_keys() {
         mini.apply(&mut refs, key, state).unwrap();
     }
 
+    let mini = MiniPageMut::from_bytes_mut(&mut mini_bytes);
     let leaf_ref = LeafRef {
-        base: Page::validate(&base).unwrap(),
-        mini: Some(MiniPage::from_bytes(&mini_bytes)),
+        base: Page::validate_bytes(&mut base).unwrap(),
+        mini: Some(mini.as_ref()),
     };
     let all: Vec<_> = leaf_ref
         .range(None, None)
@@ -83,7 +83,7 @@ fn range_merges_base_and_mini_and_hides_absent_keys() {
 #[test]
 fn merges_apply_dirty_records_and_drop_clean_ones() {
     let mut base = fenced(512, b"a", b"z");
-    let page = Page::mut_from_bytes(&mut base).unwrap();
+    let page = Page::from_bytes_mut(&mut base);
     page.try_insert(b"b", b"base").unwrap();
     page.try_insert(b"d", b"base").unwrap();
 
@@ -96,14 +96,14 @@ fn merges_apply_dirty_records_and_drop_clean_ones() {
     mini.apply(&mut refs, b"e", RecordState::Cache(b"clean"))
         .unwrap();
 
-    let mini = MiniPage::from_bytes(&mini_bytes);
+    let mini = MiniPageMut::from_bytes_mut(&mut mini_bytes);
     let mut leaf_mut = LeafMut {
-        base: Page::mut_from_bytes(&mut base).unwrap(),
-        mini: Some(mini),
+        base: Page::from_bytes_mut(&mut base),
+        mini: Some(mini.as_ref()),
     };
     assert_eq!(leaf_mut.merge_fits(), Ok(true));
     leaf_mut.merge_in_place().unwrap();
-    let keys: Vec<_> = Page::validate(&base)
+    let keys: Vec<_> = Page::validate_bytes(&mut base)
         .unwrap()
         .iter()
         .map(|r| r.key.to_vec())
@@ -140,7 +140,7 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
         let m = classes.largest();
         for interleave in [false, true] {
             let mut base = fenced(l, &vec![0x01; k], &vec![0x02; k]);
-            let page = Page::mut_from_bytes(&mut base).unwrap();
+            let page = Page::from_bytes_mut(&mut base);
             let value = vec![0xbb; v];
             let mut oracle = BTreeMap::new();
             let mut index = 0;
@@ -178,9 +178,10 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
             }
             assert!(index > 0, "the largest class holds a maximum record");
 
+            let mini = MiniPageMut::from_bytes_mut(&mut mini_bytes);
             let mut leaf_mut = LeafMut {
-                base: Page::mut_from_bytes(&mut base).unwrap(),
-                mini: Some(MiniPage::from_bytes(&mini_bytes)),
+                base: Page::from_bytes_mut(&mut base),
+                mini: Some(mini.as_ref()),
             };
             let mut right = vec![0; l];
             let mut all: Vec<_> = Vec::new();
@@ -198,7 +199,7 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
                         .map(|r| (r.key.to_vec(), r.state.value().unwrap().to_vec())),
                 );
             }
-            let mut left: Vec<_> = Page::validate(&base)
+            let mut left: Vec<_> = Page::validate_bytes(&mut base)
                 .unwrap()
                 .iter()
                 .map(|r| (r.key.to_vec(), r.state.value().unwrap().to_vec()))

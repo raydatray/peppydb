@@ -222,7 +222,6 @@ dependencies = [
  "bf-tree-node-id",
  "bf-tree-page",
  "thiserror",
- "zerocopy",
 ]
 
 [[package]]

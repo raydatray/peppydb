@@ -17,7 +17,7 @@ fn single_leaf_tree_serves_lookups() {
     assert_eq!(tree.locate(b"a"), (leaf(0), vec![]));
     let root = tree.find_leaf(b"");
     let mut bytes = tree.leaves.page_copy(root).unwrap();
-    let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(&mut bytes).unwrap();
+    let page = Page::from_bytes_mut(&mut bytes);
     page.try_insert(b"a", b"1").unwrap();
     tree.leaves.overwrite(root, &mut bytes).unwrap();
     assert_eq!(tree.get(b"a"), Ok(Some(b"1".to_vec())));
@@ -208,7 +208,7 @@ fn checker_catches_empty_inner_nodes_and_stray_records() {
     // Page validation rejects the stray record, so the checker cannot load
     // the leaf and reports it before its own range check.
     assert_eq!(
-        Page::validate(&bytes).err(),
+        Page::validate_bytes(&mut bytes).err(),
         Some(PageError::Corrupt("record at or above the upper fence"))
     );
     assert_eq!(

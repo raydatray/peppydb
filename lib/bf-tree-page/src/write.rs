@@ -1,5 +1,3 @@
-use zerocopy::{FromBytes, IntoBytes};
-
 use super::layout::{COUNT_MASK, HEADER_BYTES, MAX_KEY_LEN, MAX_VALUE_LEN, SLOT_BYTES, Slot};
 use super::{Page, PageError, RecordState};
 
@@ -59,12 +57,12 @@ impl Page {
         };
         let index = record + self.record_start();
 
-        let mut slot = self.slots()[index];
+        let mut slot = self.slot(index);
 
         let value = state.value().unwrap_or_default();
         if value.len() <= slot.value_len() {
             let start = self.suffix_range(&slot).end;
-            self.as_mut_bytes()[start..start + value.len()].copy_from_slice(value);
+            self.as_bytes_mut()[start..start + value.len()].copy_from_slice(value);
 
             slot.set_value_len(value.len() as u16);
         } else {
@@ -78,13 +76,16 @@ impl Page {
             let offset = end - payload_len;
             let suffix = &key[self.prefix_len()..];
             let value_start = offset + suffix.len();
-            self.as_mut_bytes()[offset..value_start].copy_from_slice(suffix);
-            self.as_mut_bytes()[value_start..end].copy_from_slice(value);
+            let bytes = self.as_bytes_mut();
+            bytes[offset..value_start].copy_from_slice(suffix);
+            bytes[value_start..end].copy_from_slice(value);
 
             slot.offset.set(offset as u16);
             slot.set_value_len(value.len() as u16);
 
-            self.header.remaining_size.set((free - payload_len) as u16);
+            self.header_mut()
+                .remaining_size
+                .set((free - payload_len) as u16);
         }
         slot.set_kind(state.kind());
         self.slots_mut()[index] = slot;
@@ -134,13 +135,11 @@ impl Page {
         let suffix = &key[omitted..];
         let value_start = offset + suffix.len();
 
-        let bytes = self.as_mut_bytes();
+        let bytes = self.as_bytes_mut();
         bytes[offset..value_start].copy_from_slice(suffix);
         bytes[value_start..payload_start].copy_from_slice(value);
 
-        let (slots, _): (&mut [Slot], _) =
-            FromBytes::mut_from_prefix_with_elems(&mut self.data, count + 1)
-                .expect("preflight reserved space for the new slot");
+        let slots = self.slots_mut_with_len(count + 1);
         slots.copy_within(index..count, index + 1);
         slots[index] = Slot::new(
             offset as u16,
@@ -150,9 +149,10 @@ impl Page {
             state.kind(),
         );
 
-        let flags = self.header.count_and_flags.get() & !COUNT_MASK;
-        self.header.count_and_flags.set(flags | (count + 1) as u16);
-        self.header.remaining_size.set((free - needed) as u16);
+        let header = self.header_mut();
+        let flags = header.count_and_flags.get() & !COUNT_MASK;
+        header.count_and_flags.set(flags | (count + 1) as u16);
+        header.remaining_size.set((free - needed) as u16);
 
         Ok(())
     }
@@ -171,12 +171,12 @@ impl Page {
         let index = index + self.record_start();
         let count = self.slot_count();
         self.slots_mut().copy_within(index + 1..count, index);
-        let flags = self.header.count_and_flags.get() & !COUNT_MASK;
+        let free = self.free_bytes();
+        let header = self.header_mut();
+        let flags = header.count_and_flags.get() & !COUNT_MASK;
 
-        self.header.count_and_flags.set(flags | (count - 1) as u16);
-        self.header
-            .remaining_size
-            .set((self.free_bytes() + SLOT_BYTES) as u16);
+        header.count_and_flags.set(flags | (count - 1) as u16);
+        header.remaining_size.set((free + SLOT_BYTES) as u16);
 
         Ok(true)
     }
