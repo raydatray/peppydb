@@ -79,29 +79,26 @@ impl Page {
             .sum()
     }
 
-    /// Check a batch in one pass: the page is fenced, and every record has a
-    /// nonempty in-range key, fits an empty page, is dirty, and comes after
-    /// the previous one.
+    /// Check a batch in one pass without allocating: the page is fenced, and
+    /// every record has a nonempty in-range key, fits an empty page, is dirty,
+    /// and comes after the previous one.
     fn check_batch<'b>(&self, batch: impl Iterator<Item = RecordRef<'b>>) -> Result<(), PageError> {
         if self.fences().is_none() {
             return Err(PageError::InvalidFences);
         }
 
-        let mut key = Vec::new();
-        let mut previous: Option<Vec<u8>> = None;
+        let mut previous: Option<KeyRef<'b>> = None;
         for record in batch {
-            key.clear();
-            key.extend(record.key.bytes());
-            self.record_size(&key, record.state)?;
+            self.record_size(record.key, record.state)?;
             if !record.state.kind().is_dirty() {
                 return Err(PageError::InvalidBatch("batch holds a clean record"));
             }
-            if previous.as_ref().is_some_and(|previous| *previous >= key) {
+            if previous.is_some_and(|previous| previous >= record.key) {
                 return Err(PageError::InvalidBatch(
                     "batch keys are not strictly increasing",
                 ));
             }
-            previous = Some(key.clone());
+            previous = Some(record.key);
         }
 
         Ok(())

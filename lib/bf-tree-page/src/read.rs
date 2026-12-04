@@ -2,8 +2,6 @@ use std::cmp::Ordering;
 use std::iter::FusedIterator;
 use std::ops::Range;
 
-use super::layout::PREVIEW_BYTES;
-#[cfg(test)]
 use super::layout::Slot;
 use super::{KeyRef, Page, PageError, RecordKind, RecordRef, RecordState};
 
@@ -97,7 +95,7 @@ impl Page {
         let prefix = self.prefix();
         match key.strip_prefix(prefix) {
             Some(query) => {
-                let query_word = preview_word(query);
+                let query_word = u16::from_be_bytes(Slot::preview_bytes(query));
                 let start = self.record_start();
                 let mut low = 0;
                 let mut high = self.len();
@@ -119,10 +117,7 @@ impl Page {
 
     /// Compare slot `slot_index`'s stored suffix with `query`, whose preview
     /// word is `query_word`, computed once per search. Compares the zero-padded
-    /// previews as integers and loads the stored suffix only on a tie. See
-    /// [`padded_word`] for why a strict inequality orders the full suffixes.
-    ///
-    /// [`padded_word`]: crate::key::padded_word
+    /// previews as integers and loads the stored suffix only on a tie.
     fn compare_slot(&self, slot_index: usize, query: &[u8], query_word: u16) -> Ordering {
         u16::from_be_bytes(self.slot_preview(slot_index))
             .cmp(&query_word)
@@ -136,18 +131,9 @@ impl Page {
     #[cfg(test)]
     pub(super) fn compare_suffix(&self, slot: &Slot, query: &[u8]) -> Ordering {
         u16::from_be_bytes(slot.preview)
-            .cmp(&preview_word(query))
+            .cmp(&u16::from_be_bytes(Slot::preview_bytes(query)))
             .then_with(|| self.payload_slice(self.suffix_range(slot)).cmp(query))
     }
-}
-
-/// A suffix's first `PREVIEW_BYTES` bytes, zero-padded, as a slot stores
-/// them, read as a big-endian integer.
-fn preview_word(suffix: &[u8]) -> u16 {
-    let mut preview = [0; PREVIEW_BYTES];
-    let len = suffix.len().min(PREVIEW_BYTES);
-    preview[..len].copy_from_slice(&suffix[..len]);
-    u16::from_be_bytes(preview)
 }
 
 impl<'p> IntoIterator for &'p Page {

@@ -104,10 +104,7 @@ impl Page {
 
             if !is_fence {
                 let stored = page.payload_slice(slot.stored_key_range(omitted));
-                let preview_len = stored.len().min(slot.preview.len());
-                if slot.preview[..preview_len] != stored[..preview_len]
-                    || slot.preview[preview_len..].iter().any(|&byte| byte != 0)
-                {
+                if slot.preview != Slot::preview_bytes(stored) {
                     return Err(corrupt("slot preview differs from the stored key"));
                 }
             }

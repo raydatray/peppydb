@@ -162,7 +162,10 @@ fn separator_is_right_lower_fence_and_routes_agree() {
         assert_eq!(page.check_key(key).is_ok(), !right, "{key:?}");
         assert_eq!(split.right.check_key(key).is_ok(), right, "{key:?}");
     }
-    assert_eq!(split.right.check_key(b"z"), Err(PageError::KeyOutOfRange));
+    assert_eq!(
+        split.right.check_key(b"z".as_slice()),
+        Err(PageError::KeyOutOfRange)
+    );
 }
 
 #[test]

@@ -63,15 +63,14 @@ impl<'a> MiniPage<'a> {
     /// clear reference bits. Panics if the kept records do not fit `dst`.
     pub fn copy_into<'d>(self, dst: &'d mut [u8], discard_cold_clean: bool) -> MiniPageMut<'d> {
         let copy = MiniPageMut::init(dst);
-        let mut key = Vec::new();
         for (record, referenced) in self.0.iter_marked() {
             if discard_cold_clean && !record.state.kind().is_dirty() && !referenced {
                 continue;
             }
-            key.clear();
-            key.extend(record.key.bytes());
+            // Mini-pages are unfenced (empty prefix), so `suffix()` is the full key.
+            debug_assert!(record.key.prefix().is_empty());
             copy.0
-                .upsert(&key, record.state)
+                .upsert(record.key.suffix(), record.state)
                 .expect("the destination holds the kept records");
         }
         copy
