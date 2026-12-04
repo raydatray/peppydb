@@ -19,7 +19,7 @@ fn residency(tree: &Tree, id: LeafId) -> &'static str {
     use crate::leaf_map::Locked;
     match tree.leaves.read(id).unwrap().residency() {
         Residency::Base => "base",
-        Residency::Mini { .. } => "mini",
+        Residency::Mini(_) => "mini",
         Residency::Full(_) => "full",
     }
 }
