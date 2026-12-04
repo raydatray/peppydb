@@ -53,12 +53,6 @@ pub struct LeafMut<'a> {
 }
 
 impl<'a> LeafMut<'a> {
-    /// Whether the base page absorbs the mini-page's dirty records without a
-    /// split.
-    pub fn merge_fits(&self) -> Result<bool, PageError> {
-        self.base.merge_batch_fits(dirty(self.mini))
-    }
-
     /// Rewrite the base page with the mini-page's dirty records applied.
     /// `PageFull`, with the base unchanged, if the result does not fit.
     pub fn merge_in_place(&mut self) -> Result<(), PageError> {

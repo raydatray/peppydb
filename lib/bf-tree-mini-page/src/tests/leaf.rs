@@ -25,7 +25,7 @@ fn range_merges_base_and_mini_and_hides_absent_keys() {
         (b"f", b"base"),
         (b"h", b"base"),
     ] {
-        page.try_insert(key, value).unwrap();
+        page.upsert(key, RecordState::Insert(value)).unwrap();
     }
 
     let mut mini_bytes = vec![0; 256];
@@ -85,8 +85,8 @@ fn range_merges_base_and_mini_and_hides_absent_keys() {
 fn merges_apply_dirty_records_and_drop_clean_ones() {
     let mut base = fenced(512, b"a", b"z");
     let page = Page::from_bytes_mut(&mut base);
-    page.try_insert(b"b", b"base").unwrap();
-    page.try_insert(b"d", b"base").unwrap();
+    page.upsert(b"b", RecordState::Insert(b"base")).unwrap();
+    page.upsert(b"d", RecordState::Insert(b"base")).unwrap();
 
     let mut mini_bytes = vec![0; 256];
     let mut mini = MiniPageMut::init(&mut mini_bytes);
@@ -99,7 +99,6 @@ fn merges_apply_dirty_records_and_drop_clean_ones() {
         base: Page::from_bytes_mut(&mut base),
         mini: Some(mini),
     };
-    assert_eq!(leaf_mut.merge_fits(), Ok(true));
     leaf_mut.merge_in_place().unwrap();
     let keys: Vec<_> = Page::validate_bytes(&mut base)
         .unwrap()
@@ -142,7 +141,7 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
             let mut index = 0;
             loop {
                 let key = key(if interleave { index * 2 } else { index }, k);
-                if page.try_insert(&key, &value).is_err() {
+                if page.upsert(&key, RecordState::Insert(&value)).is_err() {
                     break;
                 }
                 oracle.insert(key, value.clone());
@@ -178,7 +177,7 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
             };
             let mut right = vec![0; l];
             let mut all: Vec<_> = Vec::new();
-            assert!(!leaf_mut.merge_fits().unwrap());
+            assert_eq!(leaf_mut.merge_in_place(), Err(PageError::PageFull));
             {
                 let split = leaf_mut
                     .merge_split(&mut right)

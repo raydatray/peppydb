@@ -114,7 +114,8 @@ fn add_leaf(
     let mut bytes = vec![0; tree.config.leaf_capacity];
     let page = Page::init_with_fences(&mut bytes, fences).unwrap();
     for key in keys {
-        page.try_insert(key, &value_of(key)).unwrap();
+        page.upsert(key, bf_tree_page::RecordState::Insert(&value_of(key)))
+            .unwrap();
     }
     tree.leaves.overwrite(id, &mut bytes).unwrap();
     ChildRef::Leaf(id)
@@ -161,7 +162,16 @@ fn three_level() -> Tree {
 /// Stamp raw page bytes with `leaf` and seal their checksum, as
 /// `write_through` does, for fixtures that write the store directly.
 fn stamp(bytes: &mut [u8], leaf: u64) {
+    let seq = bf_tree_page::raw_header_stamps(bytes).map_or(0, |(seq, _)| seq);
     let page = Page::from_bytes_mut(bytes);
-    page.set_leaf(Some(LeafId::new(leaf).unwrap())).unwrap();
-    page.seal();
+    page.seal(LeafId::new(leaf).unwrap(), seq).unwrap();
+}
+
+/// Recompute the raw CRC32C at bytes `28..32` after tampering with raw page
+/// bytes in corruption tests.
+fn reseal_raw(bytes: &mut [u8]) {
+    let crc = crc32c::crc32c(&bytes[..28]);
+    let crc = crc32c::crc32c_append(crc, &[0; 4]);
+    let crc = crc32c::crc32c_append(crc, &bytes[32..]);
+    bytes[28..32].copy_from_slice(&crc.to_le_bytes());
 }

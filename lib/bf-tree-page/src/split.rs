@@ -107,7 +107,7 @@ impl Page {
         for record in records {
             key.clear();
             key.extend(record.key.bytes());
-            page.try_insert_record(&key, record.state)
+            page.upsert(&key, record.state)
                 .expect("selection budgeted every record");
         }
 

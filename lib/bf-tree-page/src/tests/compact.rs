@@ -12,8 +12,7 @@ fn removal_releases_slots_and_compaction_recovers_payloads() {
             RecordState::Phantom,
         ];
         for (index, state) in states.into_iter().enumerate() {
-            page.try_insert_record(&[b'a' + index as u8], state)
-                .unwrap();
+            page.upsert(&[b'a' + index as u8], state).unwrap();
         }
         let before = page.as_bytes().to_vec();
         assert_eq!(page.remove(b""), Err(PageError::EmptyKey));
@@ -30,7 +29,7 @@ fn removal_releases_slots_and_compaction_recovers_payloads() {
             let before = page.as_bytes().to_vec();
             assert_eq!(page.remove(&key), Ok(false));
             assert_eq!(page.as_bytes(), before);
-            assert_eq!(page.get(&key), Ok(None));
+            assert_eq!(page.get(&key), None);
         }
         assert!(page.is_empty());
         assert_eq!(page.compact(), holes);
@@ -44,14 +43,17 @@ fn removal_releases_slots_and_compaction_recovers_payloads() {
 fn fragmented_insertion_fails_without_implicit_compaction() {
     let mut storage = [0; 64];
     let page = Page::init(&mut storage).unwrap();
-    page.try_insert(b"a", &[7; 23]).unwrap();
+    page.upsert(b"a", RecordState::Insert(&[7; 23])).unwrap();
     page.remove(b"a").unwrap();
     assert_eq!(page.free_bytes(), 8);
     let before = page.as_bytes().to_vec();
-    assert_eq!(page.try_insert(b"b", b""), Err(PageError::PageFull));
+    assert_eq!(
+        page.upsert(b"b", RecordState::Insert(b"")),
+        Err(PageError::PageFull)
+    );
     assert_eq!(page.as_bytes(), before);
     assert_eq!(page.compact(), 24);
-    page.try_insert(b"b", &[9; 23]).unwrap();
+    page.upsert(b"b", RecordState::Insert(&[9; 23])).unwrap();
     assert_eq!(page.free_bytes(), 0);
 }
 
@@ -66,9 +68,9 @@ fn compaction_reclaims_deleted_values_and_preserves_metadata() {
         (b"d", RecordState::Phantom),
         (b"e", RecordState::Delete),
     ] {
-        page.try_insert_record(key, state).unwrap();
+        page.upsert(key, state).unwrap();
     }
-    page.try_upsert(b"b", RecordState::Delete).unwrap();
+    page.upsert(b"b", RecordState::Delete).unwrap();
     let flags = page.header().count_and_flags.get() | 0x3000;
     page.header_mut().count_and_flags.set(flags);
     page.as_mut_bytes()[16..32].fill(0xa5);
@@ -104,6 +106,6 @@ fn compaction_reclaims_deleted_values_and_preserves_metadata() {
         .collect();
     assert_eq!(actual, records);
     assert_eq!(read_u16(page.as_bytes(), 36), 0);
-    assert_eq!(page.get(b"b").unwrap().unwrap().state, RecordState::Delete);
+    assert_eq!(page.get(b"b").unwrap().state, RecordState::Delete);
     assert_eq!(page.compact(), 0);
 }

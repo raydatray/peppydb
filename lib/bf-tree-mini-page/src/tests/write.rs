@@ -81,12 +81,6 @@ fn compaction_is_chosen_when_holes_suffice() {
     buffer_record(&mut slot, &buffer, &classes, b"a", &[1; 14]);
     buffer_record(&mut slot, &buffer, &classes, b"b", &[]);
     assert_eq!(capacity(&slot), 64);
-    assert_eq!(
-        MiniPage::from_block(slot.as_ref().unwrap())
-            .page()
-            .free_bytes(),
-        0
-    );
     // Shrinking "a" leaves a 14-byte hole. Growing it again needs a fresh
     // 7-byte payload, which only compaction can provide.
     buffer_record(&mut slot, &buffer, &classes, b"a", &[]);

@@ -131,7 +131,8 @@ fn built(n: u32, inner_capacity: usize) -> Tree {
         let mut bytes = vec![0; config.leaf_capacity];
         let page = Page::init_with_fences(&mut bytes, fences).unwrap();
         if let Some(lower) = &bounds.lower {
-            page.try_insert(lower, b"v").unwrap();
+            page.upsert(lower, bf_tree_page::RecordState::Insert(b"v"))
+                .unwrap();
         }
         tree.leaves.overwrite(bounds.id, &mut bytes).unwrap();
     }
@@ -474,7 +475,8 @@ fn open_rejects_configurations_the_pages_do_not_respect() {
         },
     )
     .unwrap();
-    page.try_insert(&[1; 8], b"v").unwrap();
+    page.upsert(&[1; 8], bf_tree_page::RecordState::Insert(b"v"))
+        .unwrap();
     stamp(&mut bytes, 0);
     store.write(id, &bytes).unwrap();
     assert_eq!(

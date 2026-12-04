@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicU8;
 
 use bf_tree_circular_buffer::Block;
-use bf_tree_page::{Page, PageError, RecordRef, RecordState};
+use bf_tree_page::{Page, PageError, RecordRef, RecordState, UpsertOutcome};
 
 /// Shared read view of an unfenced mini-page backed by atomic bytes.
 #[derive(Clone, Copy, Debug)]
@@ -71,7 +71,7 @@ impl<'a> MiniPage<'a> {
             key.clear();
             key.extend(record.key.bytes());
             copy.0
-                .try_insert_record(&key, record.state)
+                .upsert(&key, record.state)
                 .expect("the destination holds the kept records");
         }
         copy
@@ -127,15 +127,13 @@ impl<'a> MiniPageMut<'a> {
     /// page may hold the key. Returns `PageFull` or `RecordTooLarge` with the
     /// page unchanged; it never compacts or grows.
     pub fn apply(&mut self, key: &[u8], state: RecordState<'_>) -> Result<Apply, PageError> {
-        if let Some(index) = self.0.find_index(key)?
-            && self.0.record_at(index).state.kind().is_dirty()
-            && !state.kind().is_dirty()
-        {
-            return Ok(Apply::SkippedDirty);
+        let incoming_dirty = state.kind().is_dirty();
+        match self.0.upsert_if(key, state, |existing| {
+            incoming_dirty || !existing.is_dirty()
+        })? {
+            UpsertOutcome::Inserted | UpsertOutcome::Replaced => Ok(Apply::Applied),
+            UpsertOutcome::Skipped => Ok(Apply::SkippedDirty),
         }
-
-        self.0.try_upsert(key, state)?;
-        Ok(Apply::Applied)
     }
 
     /// Pack the payloads; slot positions and reference bits are preserved.

@@ -31,12 +31,10 @@ fn lookup_marking_answers_per_kind_and_marks_exactly_the_hit_slot() {
         let mut bytes = vec![0; 256];
         let mut mini = MiniPageMut::init(&mut bytes);
         let page = mini.page_mut();
-        page.try_insert_record(b"a", RecordState::Insert(b"1"))
-            .unwrap();
-        page.try_insert_record(b"b", RecordState::Delete).unwrap();
-        page.try_insert_record(b"c", RecordState::Cache(b"3"))
-            .unwrap();
-        page.try_insert_record(b"d", RecordState::Phantom).unwrap();
+        page.upsert(b"a", RecordState::Insert(b"1")).unwrap();
+        page.upsert(b"b", RecordState::Delete).unwrap();
+        page.upsert(b"c", RecordState::Cache(b"3")).unwrap();
+        page.upsert(b"d", RecordState::Phantom).unwrap();
         let mini = MiniPage::from_atomic(AtomicU8::from_mut_slice(&mut bytes));
 
         assert_eq!(mini.lookup_marking(key), answer);
@@ -51,8 +49,7 @@ fn lookup_marking_answers_per_kind_and_marks_exactly_the_hit_slot() {
 }
 
 fn kind_of(mini: MiniPage<'_>, key: &[u8]) -> Option<(bf_tree_page::RecordKind, Option<Vec<u8>>)> {
-    let index = mini.page().find_index(key).unwrap()?;
-    let state = mini.page().record_at(index).state;
+    let state = mini.page().get(key)?.state;
     Some((state.kind(), state.value().map(<[u8]>::to_vec)))
 }
 

@@ -18,7 +18,8 @@ fn single_leaf_tree_serves_lookups() {
     let root = tree.find_leaf(b"");
     let mut bytes = tree.leaves.page_copy(root).unwrap();
     let page = Page::from_bytes_mut(&mut bytes);
-    page.try_insert(b"a", b"1").unwrap();
+    page.upsert(b"a", bf_tree_page::RecordState::Insert(b"1"))
+        .unwrap();
     tree.leaves.overwrite(root, &mut bytes).unwrap();
     assert_eq!(tree.get(b"a"), Ok(Some(b"1".to_vec())));
     assert_eq!(tree.check_invariants(), Ok(()));

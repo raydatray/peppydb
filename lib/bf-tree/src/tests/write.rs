@@ -39,7 +39,8 @@ fn base_records(tree: &Tree) -> usize {
 /// Leaf 0's base page, the only leaf of a one-leaf tree.
 fn root_free_bytes(tree: &Tree) -> usize {
     let mut bytes = tree.leaves.page_copy(LeafId::new(0).unwrap()).unwrap();
-    Page::validate_bytes(&mut bytes).unwrap().free_bytes()
+    Page::validate_bytes(&mut bytes).unwrap();
+    usize::from(u16::from_le_bytes([bytes[4], bytes[5]]))
 }
 
 fn put(tree: &mut Tree, model: &mut Model, key: &[u8], value: &[u8]) {
@@ -122,7 +123,7 @@ fn holes_are_compacted_before_growing_or_merging() {
     let mut bytes = mini(&tree);
     let page = Page::validate_bytes(&mut bytes).unwrap();
     assert_eq!(page.capacity(), 128);
-    assert_eq!(page.reclaimable_bytes(), 32);
+    assert_eq!(Page::from_bytes_mut(&mut bytes).compact(), 32);
     // 4 * 12 live bytes plus 2 * 20 new ones fit 96 only after compaction.
     for i in 4..6 {
         put(&mut tree, &mut model, &key(i), &[3; 8]);
@@ -130,7 +131,7 @@ fn holes_are_compacted_before_growing_or_merging() {
     let mut bytes = mini(&tree);
     let page = Page::validate_bytes(&mut bytes).unwrap();
     assert_eq!((page.capacity(), page.len()), (128, 6));
-    assert_eq!(page.reclaimable_bytes(), 0);
+    assert_eq!(Page::from_bytes_mut(&mut bytes).compact(), 0);
     // Nothing merged: the base page is still empty.
     assert_eq!(base_records(&tree), 0);
     assert_eq!(tree.leaf_count(), 1);
