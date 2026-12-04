@@ -185,18 +185,12 @@ pub(super) struct LeafEntry {
     /// The ID names no leaf: a hole left by a leaf that was never written,
     /// or a discarded split half.
     freed: bool,
-    /// A circular-buffer block holding this leaf's mini-page, or, without
-    /// `refs`, its full page.
-    block: Option<Block>,
-    /// Reference bits for the mini-page's slots; `Some` exactly when the
-    /// block is a mini-page.
-    refs: Option<Box<RefBits>>,
+    /// A circular-buffer block holding this leaf's mini-page or full page.
+    cached: CachedBlock,
     /// Changes (wrapping) on every block change: allocation, growth,
     /// relocation, merge, promotion. A read's hint applies only if it is
     /// unchanged.
     version: u32,
-    /// A full page is newer than the store. False in every other state.
-    dirty: bool,
 }
 
 pub(super) struct LeafRead<'m>  { id: LeafId, entry: RwLockReadGuard<'m, LeafEntry> }

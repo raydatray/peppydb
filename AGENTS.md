@@ -61,6 +61,12 @@ The user may also explicitly ask to skip planning.
   (`stateDiagram-v2`, `sequenceDiagram`, `flowchart`) for state machines and
   flows. Avoid beta Mermaid types (`block-beta`, `packet-beta`) that do not
   render across editors.
+- For `.excalidraw.svg` diagrams, use the shared style: `fillStyle: "solid"`,
+  `roughness: 0`, `#1e1e1e` text on light-pastel boxes (Header `#fff9db` /
+  `#d9480f`, Active/Slot `#e7f5ff` / `#1971c2`, Atomic/Warning `#fff0f6` /
+  `#c2255c`, Payload/Live `#ebfbee` / `#2b8a3e`, Free/Gap `#f1f3f5` /
+  `#868e96` dashed), `Nunito` for prose and monospace (`fontFamily: 8`) for
+  identifiers and byte offsets.
 - Capture component relationships, important invariants and guarantees,
   and the reasoning behind significant trade-offs.
 - Create or update a design document when work establishes or changes

@@ -456,27 +456,22 @@ The header is 32 bytes. Bytes `8..32`:
 
 | Bytes | Field | Meaning |
 | --- | --- | --- |
-| `8..16` | `backing_leaf: U64` | The leaf that a mini-page overlays. `u64::MAX` (none) for base pages and full pages |
+| `8..16` | `reserved: U64` | Reserved bytes, always zero |
 | `16..24` | `write_seq: U64` | The write sequence of the write-through that stored the page. Both halves of a split share one value. Zero in pages never stored, including mini-pages |
 | `24..28` | `leaf: U32` | The leaf that a stored base page belongs to. `NO_LEAF = u32::MAX` means none |
 | `28..32` | `crc: U32` | CRC32C of the whole page with bytes `28..32` (`CRC_RANGE`) taken as zero |
 
-- `backing_leaf` keeps its literal meaning: the leaf that an overlay
-  covers. A separate `leaf` field names a stored base page's own leaf.
-- `Page::leaf()` returns `Option<LeafId>`. `Page::set_leaf(Some(id))`
-  returns `PageError::LeafIdTooLarge` if `id.raw() >= u32::MAX`.
-- `Page::write_seq()` and `Page::set_write_seq(seq)` read and write the
-  sequence. Plan 0018 renamed the field from the inactive `lsn`.
+- `Page::leaf()` returns `Option<LeafId>`. `Page::seal(leaf, write_seq)`
+  stamps `leaf`, stamps `write_seq`, and writes `crc` in one call, returning
+  `PageError::LeafIdTooLarge` if `leaf.raw() >= u32::MAX`.
 - An all-zero header reads as `leaf() == Some(LeafId(0))`, not `None`,
   because the sentinel is `u32::MAX`. `open` therefore tests for an all-zero
   page before it reads any header field, and it detects "header did not
   land" by `write_seq == 0`, not by the leaf stamp.
 - The checksum covers every byte of the page: the header, including
   `write_seq` and `leaf`, the slot directory, the payloads, and the free
-  gap. `Page::checksum`, `stored_checksum`, `seal`, and `verify_checksum`
-  work on a valid `Page`. The free function
-  `bf_tree_page::verify_stored_checksum(&[u8])` works on raw bytes that may
-  not be a valid page: it reads only the `crc` field and computes the CRC
+  gap. `bf_tree_page::verify_stored_checksum(&[u8])` works on raw bytes that
+  may not be a valid page: it reads only the `crc` field and computes the CRC
   over the slice length, never over a `capacity` read from a possibly
   damaged header.
 - `bf_tree_page::raw_header_stamps(&[u8])` returns `(write_seq, leaf)` from
@@ -486,18 +481,16 @@ The header is 32 bytes. Bytes `8..32`:
 ### Who stamps and seals
 
 `LeafMap::write_through` is the only place that stamps and seals a page
-for the store. For each page, it calls `set_write_seq(seq)`, then
-`set_leaf(Some(id))`, then `seal()` as the last change, and then writes the
-page. The checksum therefore covers both stamps.
+for the store. For each page, it calls `page.seal(id, seq)` as the last
+change, and then writes the page. The checksum therefore covers both stamps.
 
 The checksum is valid only for bytes as stored:
 
 - `Page::init` and `Page::init_with_fences` set `write_seq` to zero, `leaf`
   to none, and `crc` to zero.
-- Split and merge outputs copy `backing_leaf`, `write_seq`, `leaf`, and
-  `crc` from the source page. In-place changes (inserts, removals,
-  compaction) leave them as they are. Either way the `crc` is stale after a
-  change. No page operation seals.
+- Split and merge outputs inherit `write_seq` and `leaf` and clear `crc` to
+  zero. In-place changes (upserts, removals, compaction) leave the stored
+  `crc` stale. No page operation seals except `Page::seal`.
 - Mini-pages are never written to the store. Nothing stamps or seals them.
 - A full page loaded from the store keeps the stored stamps and `crc`.
   Direct writes make the `crc` stale. Its next write-through stamps and
