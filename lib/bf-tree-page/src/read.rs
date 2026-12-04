@@ -2,9 +2,9 @@ use std::cmp::Ordering;
 use std::iter::FusedIterator;
 use std::ops::Range;
 
-use zerocopy::IntoBytes;
-
-use super::layout::{PREVIEW_BYTES, Slot};
+use super::layout::PREVIEW_BYTES;
+#[cfg(test)]
+use super::layout::Slot;
 use super::{KeyRef, Page, PageError, RecordKind, RecordRef, RecordState};
 
 impl Page {
@@ -67,20 +67,20 @@ impl Page {
 
     /// The record at `index` in key order. Panics if `index >= self.len()`.
     pub fn record_at(&self, index: usize) -> RecordRef<'_> {
-        let slot = self.record_slots()[index];
+        assert!(index < self.len(), "record index out of bounds");
+        let slot = self.slot(self.record_start() + index);
         let suffix = self.suffix_range(&slot);
         let value = suffix.end..suffix.end + slot.value_len();
-        let bytes = self.as_bytes();
 
         let state = match slot.kind() {
-            RecordKind::Insert => RecordState::Insert(&bytes[value]),
+            RecordKind::Insert => RecordState::Insert(self.payload_slice(value)),
             RecordKind::Delete => RecordState::Delete,
-            RecordKind::Cache => RecordState::Cache(&bytes[value]),
+            RecordKind::Cache => RecordState::Cache(self.payload_slice(value)),
             RecordKind::Phantom => RecordState::Phantom,
         };
 
         RecordRef {
-            key: KeyRef::new(self.prefix(), &bytes[suffix]),
+            key: KeyRef::new(self.prefix(), self.payload_slice(suffix)),
             state,
         }
     }
@@ -95,30 +95,46 @@ impl Page {
         match key.strip_prefix(prefix) {
             Some(query) => {
                 let query_word = preview_word(query);
-                self.record_slots()
-                    .binary_search_by(|slot| self.compare_preview(slot, query, query_word))
+                let start = self.record_start();
+                let mut low = 0;
+                let mut high = self.len();
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    let slot_index = start + mid;
+                    match self.compare_slot(slot_index, query, query_word) {
+                        Ordering::Less => low = mid + 1,
+                        Ordering::Greater => high = mid,
+                        Ordering::Equal => return Ok(mid),
+                    }
+                }
+                Err(low)
             }
             None if key < prefix => Err(0),
             None => Err(self.len()),
         }
     }
 
-    /// Compare a slot's stored suffix with `query`, whose preview word is
-    /// `query_word`, computed once per search. Compares the zero-padded
+    /// Compare slot `slot_index`'s stored suffix with `query`, whose preview
+    /// word is `query_word`, computed once per search. Compares the zero-padded
     /// previews as integers and loads the stored suffix only on a tie. See
     /// [`padded_word`] for why a strict inequality orders the full suffixes.
     ///
     /// [`padded_word`]: crate::key::padded_word
-    fn compare_preview(&self, slot: &Slot, query: &[u8], query_word: u16) -> Ordering {
-        u16::from_be_bytes(slot.preview)
+    fn compare_slot(&self, slot_index: usize, query: &[u8], query_word: u16) -> Ordering {
+        u16::from_be_bytes(self.slot_preview(slot_index))
             .cmp(&query_word)
-            .then_with(|| self.as_bytes()[self.suffix_range(slot)].cmp(query))
+            .then_with(|| {
+                let slot = self.slot(slot_index);
+                self.payload_slice(self.suffix_range(&slot)).cmp(query)
+            })
     }
 
-    /// [`Page::compare_preview`] for one comparison.
+    /// Compare one decoded slot with `query`.
     #[cfg(test)]
     pub(super) fn compare_suffix(&self, slot: &Slot, query: &[u8]) -> Ordering {
-        self.compare_preview(slot, query, preview_word(query))
+        u16::from_be_bytes(slot.preview)
+            .cmp(&preview_word(query))
+            .then_with(|| self.payload_slice(self.suffix_range(slot)).cmp(query))
     }
 }
 

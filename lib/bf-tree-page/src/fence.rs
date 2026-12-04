@@ -1,5 +1,3 @@
-use zerocopy::IntoBytes;
-
 use super::layout::{
     HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, LOW_INFINITY, MAX_KEY_LEN, SLOT_BYTES, Slot,
 };
@@ -66,15 +64,17 @@ impl Page {
 
         // Validation is complete; from here on, the buffer changes.
         let page = Self::init(bytes)?;
-        page.header.count_and_flags.set(HAS_FENCES | 2);
+        let capacity = page.capacity();
+        let header = page.header_mut();
+        header.count_and_flags.set(HAS_FENCES | 2);
         // The fit check bounds the prefix by the capacity.
-        page.header.prefix_len.set(prefix_len as u16);
-        page.header
+        header.prefix_len.set(prefix_len as u16);
+        header
             .remaining_size
-            .set((page.capacity() - HEADER_BYTES - needed) as u16);
+            .set((capacity - HEADER_BYTES - needed) as u16);
 
         // Fence payloads sit at the end of the page: low fence last, high just below.
-        let lower_offset = page.capacity() - lower_len;
+        let lower_offset = capacity - lower_len;
         let upper_offset = lower_offset - upper_len;
         page.install_fence(0, fences.lower, lower_offset);
         page.install_fence(1, fences.upper, upper_offset);
@@ -107,7 +107,7 @@ impl Page {
             Fence::Unbounded => Slot::new(sentinel, b"", 0, 0, RecordKind::Insert),
             Fence::Key(key) => {
                 let stored = &key[omitted..];
-                self.as_mut_bytes()[offset..offset + stored.len()].copy_from_slice(stored);
+                self.as_bytes_mut()[offset..offset + stored.len()].copy_from_slice(stored);
 
                 Slot::new(offset as u16, key, omitted, 0, RecordKind::Insert)
             }
@@ -126,14 +126,14 @@ impl Page {
         let prefix = self.prefix();
         let decode = |index: usize, infinity, omitted| {
             let prefix = &prefix[..omitted];
-            let slot = self.slots()[index];
+            let slot = self.slot(index);
 
             if slot.offset.get() == infinity {
                 return Fence::Unbounded;
             }
 
             let suffix = slot.stored_key_range(prefix.len());
-            Fence::Key(KeyRef::new(prefix, &self.as_bytes()[suffix]))
+            Fence::Key(KeyRef::new(prefix, self.payload_slice(suffix)))
         };
 
         Some(Fences {

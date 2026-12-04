@@ -165,7 +165,7 @@ pub(super) fn select_in_runs(
         let pages = run.min(page_count - start) as usize;
         let first = PageNumber::new(start).expect("page counts stay below u64::MAX");
         store.read_run(first, &mut buf[..pages * page_size])?;
-        for (raw, bytes) in (start..).zip(buf[..pages * page_size].chunks(page_size)) {
+        for (raw, bytes) in (start..).zip(buf[..pages * page_size].chunks_mut(page_size)) {
             let page_number = PageNumber::new(raw).expect("page counts stay below u64::MAX");
             if bytes.iter().all(|&byte| byte == 0) {
                 // A page allocated but never written.
@@ -237,7 +237,7 @@ pub(super) fn select_in_runs(
 /// Check one stored page whose checksum passed: its structure
 /// (`CorruptPage`), its leaf stamp, fences, and limits. Returns its leaf and bounds.
 fn check_page(
-    bytes: &[u8],
+    bytes: &mut [u8],
     page_number: PageNumber,
     config: &TreeConfig,
     max_leaf: u64,
@@ -248,7 +248,7 @@ fn check_page(
     };
     // The checksum passed, so a page that fails validation was written
     // wrong, not torn.
-    let page = Page::validate(bytes).map_err(|error| match error {
+    let page = Page::validate_bytes(bytes).map_err(|error| match error {
         PageError::Corrupt(reason) => corrupt(reason),
         other => TreeError::Page(other),
     })?;

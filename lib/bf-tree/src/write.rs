@@ -290,8 +290,7 @@ impl Tree {
         let n = self.config.leaf_capacity;
         let right = self.leaves.alloc()?;
         let result = (|| {
-            let page = zerocopy::FromBytes::mut_from_bytes(&mut scratch.page[..n])
-                .expect("scratch holds a page");
+            let page = Page::from_bytes_mut(&mut scratch.page[..n]);
             let separator = merge(page, &mut scratch.right[..n])?;
             let mut pages = [
                 (left, &mut scratch.page[..n]),

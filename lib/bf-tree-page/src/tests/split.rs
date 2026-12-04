@@ -235,7 +235,8 @@ fn non_insert_records_are_dropped_and_header_metadata_is_inherited() {
         owned(page),
         [(b"b".to_vec(), RecordKind::Insert, Some(b"live".to_vec()))]
     );
-    let right_page = Page::validate(&right).unwrap();
+    let mut right = right;
+    let right_page = Page::validate_bytes(&mut right).unwrap();
     assert_eq!(
         owned(right_page),
         [(b"g".to_vec(), RecordKind::Insert, Some(b"new".to_vec()))]
@@ -256,7 +257,8 @@ fn an_existing_key_in_the_batch_replaces_the_record() {
         page.try_insert(key, b"old").unwrap();
     }
     let (_, right) = split_and_check(page, b"e", RecordState::Insert(b"replacement"));
-    let right = Page::validate(&right).unwrap();
+    let mut right = right;
+    let right = Page::validate_bytes(&mut right).unwrap();
     let values: Vec<_> = owned(page)
         .into_iter()
         .chain(owned(right))
@@ -439,9 +441,19 @@ fn random_pages_split_exactly_as_the_calculator_predicts() {
         (Some(b"k"), Some(b"l"), b"k"),
         (Some(b"user/"), Some(b"user/\xff"), b"user/"),
     ];
-    for capacity in [128, 256, 512, 4096] {
-        for (lower, upper, start) in profiles {
-            for _ in 0..40 {
+    let (capacities, rounds): (&[usize], usize) = if cfg!(miri) {
+        (&[128], 1)
+    } else {
+        (&[128, 256, 512, 4096], 40)
+    };
+    let profiles_slice = if cfg!(miri) {
+        &profiles[..2]
+    } else {
+        &profiles[..]
+    };
+    for &capacity in capacities {
+        for &(lower, upper, start) in profiles_slice {
+            for _ in 0..rounds {
                 let mut storage = vec![0; capacity];
                 let page = Page::init_with_fences(&mut storage, fences(lower, upper)).unwrap();
                 let max_value = capacity / 16;

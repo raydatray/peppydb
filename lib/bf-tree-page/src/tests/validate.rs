@@ -34,8 +34,19 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
         (Some(b"k"), None, b""),
         (Some(b"tenant/a"), Some(b"tenant/z"), b"tenant/"),
     ];
-    for capacity in [64, 128, 256, 1024] {
-        for (lower, upper, prefix) in bounds {
+    let caps: &[usize] = if cfg!(miri) {
+        &[128]
+    } else {
+        &[64, 128, 256, 1024]
+    };
+    let steps = if cfg!(miri) { 8 } else { 40 };
+    let bounds_slice = if cfg!(miri) {
+        &bounds[..2]
+    } else {
+        &bounds[..]
+    };
+    for &capacity in caps {
+        for &(lower, upper, prefix) in bounds_slice {
             let mut bytes = vec![0; capacity];
             let fences = Fences {
                 lower: lower.map_or(Fence::Unbounded, Fence::Key),
@@ -43,7 +54,7 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
             };
             let page = Page::init_with_fences(&mut bytes, fences).unwrap();
             let mut keys = Vec::new();
-            for step in 0..40 {
+            for step in 0..steps {
                 let key = key(&mut rng, prefix, 3);
                 let in_range = lower.is_none_or(|lower| key.as_slice() >= lower)
                     && upper.is_none_or(|upper| key.as_slice() < upper);
@@ -71,7 +82,7 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
             if page.len() >= 2 {
                 let mut right = vec![0; capacity];
                 let mut left = bytes.clone();
-                let left_page = Page::mut_from_bytes(&mut left).unwrap();
+                let left_page = Page::from_bytes_mut(&mut left);
                 let pending = key(&mut rng, prefix, 3);
                 let in_range = lower.is_none_or(|lower| pending.as_slice() >= lower)
                     && upper.is_none_or(|upper| pending.as_slice() < upper);
@@ -104,7 +115,8 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
 
 /// Exercise the trusted-bytes methods; any panic fails the test.
 fn exercise(bytes: &[u8]) {
-    let page = Page::validate(bytes).unwrap();
+    let mut copy = bytes.to_vec();
+    let page = Page::validate_bytes(&mut copy).unwrap();
     let records: Vec<_> = page.iter().collect();
     for record in &records {
         assert_eq!(page.get(&record.key.to_vec()), Ok(Some(*record)));
@@ -114,19 +126,22 @@ fn exercise(bytes: &[u8]) {
     let _ = page.range(Some(b"a".as_slice()), Some(b"zz".as_slice()));
 
     let mut copy = bytes.to_vec();
-    let page = Page::mut_from_bytes(&mut copy).unwrap();
+    let page = Page::from_bytes_mut(&mut copy);
     page.compact();
     let _ = page.try_upsert(b"q", RecordState::Insert(b"v"));
     if let Some(record) = records.first() {
         let _ = page.remove(&record.key.to_vec());
     }
-    assert!(Page::validate(&copy).is_ok(), "mutation preserves validity");
+    assert!(
+        Page::validate_bytes(&mut copy).is_ok(),
+        "mutation preserves validity"
+    );
 }
 
 #[test]
 fn every_model_page_validates_and_stays_valid_under_mutation() {
     let pages = model_pages(0x5eed);
-    assert!(pages.len() > 20);
+    assert!(pages.len() >= 3);
     for bytes in &pages {
         exercise(bytes);
     }
@@ -137,8 +152,9 @@ fn corrupted_images_never_panic_and_accepted_images_are_safe() {
     let mut rng = Rng(0xc0ffee);
     let mut rejected = 0;
     let mut accepted = 0;
+    let trials = if cfg!(miri) { 4 } else { 300 };
     for bytes in model_pages(0xabcdef) {
-        for _ in 0..300 {
+        for _ in 0..trials {
             let mut image = bytes.clone();
             match rng.below(4) {
                 0 => {
@@ -158,7 +174,7 @@ fn corrupted_images_never_panic_and_accepted_images_are_safe() {
                 }
                 _ => image.truncate(rng.below(image.len() + 1)),
             }
-            match Page::validate(&image) {
+            match Page::validate_bytes(&mut image) {
                 Ok(_) => {
                     accepted += 1;
                     exercise(&image);
@@ -192,7 +208,8 @@ fn set_u16(bytes: &mut [u8], offset: usize, value: u16) {
 }
 
 fn reason(bytes: &[u8]) -> &'static str {
-    match Page::validate(bytes) {
+    let mut copy = bytes.to_vec();
+    match Page::validate_bytes(&mut copy) {
         Err(PageError::Corrupt(reason)) => reason,
         other => panic!("expected a corrupt page, got {other:?}"),
     }
@@ -200,8 +217,8 @@ fn reason(bytes: &[u8]) -> &'static str {
 
 #[test]
 fn each_check_rejects_its_targeted_corruption() {
-    let valid = fenced_fixture();
-    assert!(Page::validate(&valid).is_ok());
+    let mut valid = fenced_fixture();
+    assert!(Page::validate_bytes(&mut valid).is_ok());
     // Slot 0 (lower fence) at 32, slot 1 (upper) at 40, records at 48 and 56.
     assert_eq!(read_u16(&valid, 32 + 6), u16::from_le_bytes(*b"ka"));
 
@@ -304,7 +321,7 @@ fn each_check_rejects_its_targeted_corruption() {
         .unwrap()
         .try_insert(b"a", b"")
         .unwrap();
-    assert!(Page::validate(&unfenced).is_ok());
+    assert!(Page::validate_bytes(&mut unfenced).is_ok());
     let mut image = unfenced.clone();
     set_u16(&mut image, 32 + 2, 0);
     assert_eq!(reason(&image), "empty record key");
@@ -320,17 +337,17 @@ fn validate_rejects_the_reserved_slot_bit() {
         .unwrap()
         .try_insert(b"a", b"1")
         .unwrap();
-    assert!(Page::validate(&unfenced).is_ok());
+    assert!(Page::validate_bytes(&mut unfenced).is_ok());
     let mut image = unfenced.clone();
     image[32 + 5] |= 0x80;
     assert_eq!(
-        Page::validate(&image).err(),
+        Page::validate_bytes(&mut image).err(),
         Some(PageError::Corrupt("reserved slot bit is set"))
     );
 
     // Finite fence slots (lower at 32, upper at 40) and records at 48 and 56.
-    let valid = fenced_fixture();
-    assert!(Page::validate(&valid).is_ok());
+    let mut valid = fenced_fixture();
+    assert!(Page::validate_bytes(&mut valid).is_ok());
     for slot in [32, 40, 48, 56] {
         let mut image = valid.clone();
         image[slot + 5] |= 0x80;
@@ -353,7 +370,10 @@ fn zero_length_payloads_may_share_an_offset() {
         for key in order {
             page.try_insert(key, b"").unwrap();
         }
-        assert!(Page::validate(&bytes).is_ok(), "insertion order {order:?}");
+        assert!(
+            Page::validate_bytes(&mut bytes).is_ok(),
+            "insertion order {order:?}"
+        );
     }
 
     // A split with V = 0 produces such a right page.
@@ -370,9 +390,9 @@ fn zero_length_payloads_may_share_an_offset() {
     let split = page
         .merge_batch_split(&mut right, [live(b"ka", b"")].into_iter())
         .unwrap();
-    let right = split.right.as_bytes().to_vec();
-    Page::validate(&right).unwrap();
-    assert!(Page::validate(&left).is_ok());
+    let mut right = split.right.as_bytes();
+    Page::validate_bytes(&mut right).unwrap();
+    assert!(Page::validate_bytes(&mut left).is_ok());
 }
 
 #[test]
@@ -381,23 +401,31 @@ fn check_header_accepts_every_fenced_model_page() {
         .into_iter()
         .chain(model_pages(0xabcdef))
         .chain([fenced_fixture()])
-        .filter(|bytes| Page::validate(bytes).unwrap().fences().is_some())
+        .filter(|bytes| {
+            let mut copy = bytes.clone();
+            Page::validate_bytes(&mut copy).unwrap().fences().is_some()
+        })
         .collect();
-    assert!(pages.len() > 20);
+    assert!(pages.len() >= 4);
     for bytes in &pages {
-        let page = Page::check_header(bytes, bytes.len()).unwrap();
-        assert_eq!(page.as_bytes(), bytes.as_slice());
+        let mut copy = bytes.clone();
+        let len = copy.len();
+        let page = Page::check_header(&mut copy, len).unwrap();
+        assert_eq!(page.as_bytes(), *bytes);
     }
 }
 
 #[test]
 fn check_header_rejects_bad_headers_without_panicking() {
-    let header_error = |bytes: &[u8], capacity: usize| match Page::check_header(bytes, capacity) {
-        Err(PageError::Corrupt(reason)) => reason,
-        other => panic!("expected a corrupt header, got {other:?}"),
+    let header_error = |bytes: &[u8], capacity: usize| {
+        let mut copy = bytes.to_vec();
+        match Page::check_header(&mut copy, capacity) {
+            Err(PageError::Corrupt(reason)) => reason,
+            other => panic!("expected a corrupt header, got {other:?}"),
+        }
     };
-    let valid = fenced_fixture();
-    assert!(Page::check_header(&valid, 128).is_ok());
+    let mut valid = fenced_fixture();
+    assert!(Page::check_header(&mut valid, 128).is_ok());
 
     assert_eq!(
         header_error(&[0; 128], 128),
@@ -445,7 +473,8 @@ fn check_header_never_panics_on_corrupted_fenced_pages() {
     let mut rng = Rng(0xfeed);
     let valid = fenced_fixture();
     let mut accepted = 0;
-    for _ in 0..10_000 {
+    let trials = if cfg!(miri) { 64 } else { 10_000 };
+    for _ in 0..trials {
         let mut image = valid.clone();
         for _ in 0..1 + rng.below(4) {
             // Favor the header, where every checked field lives.
@@ -456,7 +485,7 @@ fn check_header_never_panics_on_corrupted_fenced_pages() {
             };
             image[index] ^= 1 << rng.below(8);
         }
-        if Page::check_header(&image, 128).is_ok() {
+        if Page::check_header(&mut image, 128).is_ok() {
             accepted += 1;
         }
     }

@@ -1,4 +1,4 @@
-use zerocopy::FromBytes;
+use std::sync::atomic::AtomicU8;
 
 use super::layout::{
     COUNT_MASK, HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, LOW_INFINITY, SLOT_BYTES, Slot,
@@ -6,41 +6,43 @@ use super::layout::{
 use super::{Fence, Page, PageError, RecordKind};
 
 impl Page {
-    /// Check bytes of unknown provenance and view them as a page.
+    /// Check atomic bytes of unknown provenance and view them as a page.
     ///
-    /// This is the single entry point for stored bytes. It never panics or
-    /// reads outside `bytes`, and it accepts exactly the images that this
-    /// crate's page operations produce, fenced or not:
+    /// This is the single entry point for stored or in-slab bytes. It never
+    /// panics or reads outside `bytes`, and it accepts exactly the images that
+    /// this crate's page operations produce, fenced or not:
     ///
     /// - the capacity is legal and equals the buffer length;
-    /// - only known flags are set, and the slot directory and free gap fit;
+    /// - only known flags are set, reserved header bytes are zero, and the
+    ///   slot directory and free gap fit;
     /// - every payload lies after the free gap, inside the buffer, and
     ///   nonempty payloads do not overlap;
     /// - fences, if present, are well formed, ordered, and consistent with
     ///   the stored prefix length;
     /// - record keys are nonempty, strictly increasing, inside the fences,
-    ///   and their slot previews match the stored bytes;
-    /// - no finite slot sets the reserved bit.
+    ///   their slot previews match the stored bytes, and absence records carry
+    ///   no value;
+    /// - fenced pages never have a slot's clock reference bit set.
     ///
     /// The returned page keeps the ordinary trusted-bytes contract, so every
     /// other method may rely on these checks. It costs one pass over the slot
     /// directory plus a sort of the payload ranges.
-    pub fn validate(bytes: &[u8]) -> Result<&Self, PageError> {
+    pub fn validate(bytes: &[AtomicU8]) -> Result<&Self, PageError> {
         let corrupt = PageError::Corrupt;
         let capacity = bytes.len();
         Self::check_capacity(capacity).map_err(|_| corrupt("illegal capacity"))?;
 
-        let page = Self::ref_from_bytes(bytes).map_err(|_| corrupt("header does not fit"))?;
+        let page = Self::from_atomic(bytes);
         if page.capacity() != capacity {
             return Err(corrupt("capacity field differs from the buffer length"));
         }
 
-        let flags = page.header.count_and_flags.get() & !COUNT_MASK;
+        let flags = page.header().count_and_flags.get() & !COUNT_MASK;
         if flags & !HAS_FENCES != 0 {
             return Err(corrupt("unknown header flags"));
         }
 
-        if page.header.reserved.get() != 0 {
+        if page.header().reserved.get() != 0 {
             return Err(corrupt("reserved header bytes are nonzero"));
         }
 
@@ -62,7 +64,7 @@ impl Page {
         let record_start = page.record_start();
 
         for index in 0..count {
-            let slot = page.slots()[index];
+            let slot = page.slot(index);
             let is_fence = index < record_start;
             let infinity = [LOW_INFINITY, HIGH_INFINITY][index.min(1)];
             if is_fence && slot.offset.get() == infinity {
@@ -100,7 +102,7 @@ impl Page {
             }
 
             if !is_fence {
-                let stored = &bytes[slot.stored_key_range(omitted)];
+                let stored = page.payload_slice(slot.stored_key_range(omitted));
                 let preview_len = stored.len().min(slot.preview.len());
                 if slot.preview[..preview_len] != stored[..preview_len]
                     || slot.preview[preview_len..].iter().any(|&byte| byte != 0)
@@ -131,6 +133,12 @@ impl Page {
         Ok(page)
     }
 
+    /// Convenience wrapper over [`Page::validate`] for a caller-owned mutable
+    /// byte buffer.
+    pub fn validate_bytes(bytes: &mut [u8]) -> Result<&Self, PageError> {
+        Self::validate(AtomicU8::from_mut_slice(bytes))
+    }
+
     /// Check, in O(1), that bytes look like a page this process wrote for a
     /// tree of page size `capacity`: the capacity matches, only known flags
     /// are set, fences are present, and the slot directory and free gap fit.
@@ -138,24 +146,25 @@ impl Page {
     /// This is the cheap check for pages read back after
     /// [`Page::validate`] accepted the store at open. It never panics, but it
     /// does not prove the full trusted-bytes contract.
-    pub fn check_header(bytes: &[u8], capacity: usize) -> Result<&Self, PageError> {
+    pub fn check_header(bytes: &mut [u8], capacity: usize) -> Result<&mut Self, PageError> {
         let corrupt = PageError::Corrupt;
         if bytes.len() != capacity {
             return Err(corrupt("buffer length differs from the page size"));
         }
         Self::check_capacity(capacity).map_err(|_| corrupt("illegal capacity"))?;
-        let page = Self::ref_from_bytes(bytes).map_err(|_| corrupt("header does not fit"))?;
+
+        let page = Self::from_bytes_mut(bytes);
         if page.capacity() != capacity {
             return Err(corrupt("capacity field differs from the buffer length"));
         }
-        let flags = page.header.count_and_flags.get() & !COUNT_MASK;
+        let flags = page.header().count_and_flags.get() & !COUNT_MASK;
         if flags & !HAS_FENCES != 0 {
             return Err(corrupt("unknown header flags"));
         }
         if flags & HAS_FENCES == 0 || page.slot_count() < 2 {
             return Err(corrupt("page has no fences"));
         }
-        if page.header.reserved.get() != 0 {
+        if page.header().reserved.get() != 0 {
             return Err(corrupt("reserved header bytes are nonzero"));
         }
         let gap_end = HEADER_BYTES + page.slot_count() * SLOT_BYTES + page.free_bytes();
@@ -194,9 +203,9 @@ impl Page {
             Ok(())
         };
 
-        let lower = self.slots()[0];
+        let lower = self.slot(0);
         check(lower, LOW_INFINITY)?;
-        check(self.slots()[1], HIGH_INFINITY)?;
+        check(self.slot(1), HIGH_INFINITY)?;
 
         // `prefix()` reads the prefix from the low fence's payload, so the
         // prefix must be a finite low fence's leading bytes.

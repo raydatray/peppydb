@@ -161,7 +161,7 @@ fn three_level() -> Tree {
 /// Stamp raw page bytes with `leaf` and seal their checksum, as
 /// `write_through` does, for fixtures that write the store directly.
 fn stamp(bytes: &mut [u8], leaf: u64) {
-    let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(bytes).unwrap();
+    let page = Page::from_bytes_mut(bytes);
     page.set_leaf(Some(LeafId::new(leaf).unwrap())).unwrap();
     page.seal();
 }

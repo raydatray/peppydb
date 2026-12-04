@@ -136,7 +136,8 @@ fn cmp_short_matches_slice_order() {
         state ^= state << 17;
         state
     };
-    for _ in 0..20_000 {
+    let trials = if cfg!(miri) { 200 } else { 20_000 };
+    for _ in 0..trials {
         let mut string = || -> Vec<u8> {
             let len = (next() % 20) as usize;
             // A small alphabet makes long common prefixes likely.

@@ -16,7 +16,8 @@ mod write;
 
 // Tests decode raw byte offsets rather than `Header` and `Slot`, so they
 // check the structs against the documented format independently.
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
+fn read_u16(bytes: impl AsRef<[u8]>, offset: usize) -> u16 {
+    let bytes = bytes.as_ref();
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
