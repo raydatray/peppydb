@@ -32,9 +32,9 @@ fn holds(tree: &Tree, leaf: LeafId, target: &[u8]) -> (bool, bool) {
     let mini = tree
         .leaves
         .mini_copy(leaf)
-        .is_some_and(|bytes| has(Page::validate(&bytes).unwrap()));
-    let bytes = tree.leaves.page_copy(leaf).unwrap();
-    (mini, has(Page::validate(&bytes).unwrap()))
+        .is_some_and(|mut bytes| has(Page::validate_bytes(&mut bytes).unwrap()));
+    let mut bytes = tree.leaves.page_copy(leaf).unwrap();
+    (mini, has(Page::validate_bytes(&mut bytes).unwrap()))
 }
 
 #[test]

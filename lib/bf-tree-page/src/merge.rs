@@ -6,8 +6,6 @@
 //! functions are the one merge path for mini-page merges and, through a
 //! one-record batch, for direct base-page writes.
 
-use zerocopy::IntoBytes;
-
 use super::split::{Merge, unprefixed_size};
 use super::{Fences, KeyRef, LeafSplit, Page, PageError, RecordKind, RecordRef};
 
@@ -50,7 +48,7 @@ impl Page {
             };
             self.build_output(&mut image[..capacity], fences, self.merged(batch));
         }
-        self.as_mut_bytes().copy_from_slice(&image[..capacity]);
+        self.as_bytes_mut().copy_from_slice(&image[..capacity]);
 
         Ok(())
     }

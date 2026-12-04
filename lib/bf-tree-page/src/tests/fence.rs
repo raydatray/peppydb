@@ -28,7 +28,12 @@ fn initialize_fence_profiles_at_every_capacity_and_borrow_only_storage() {
             upper: Fence::Key(b"z"),
         },
     ];
-    for capacity in (64..=4096).step_by(64) {
+    let capacities: Vec<usize> = if cfg!(miri) {
+        vec![64, 128]
+    } else {
+        (64..=4096).step_by(64).collect()
+    };
+    for capacity in capacities {
         for fences in profiles {
             let mut storage = vec![0xa5; capacity + 1];
             let page = {
@@ -241,9 +246,10 @@ fn logical_views_borrow_the_page_rather_than_the_view() {
         let record = page.get(b"acct/123").unwrap().unwrap();
         (lower.suffix(), upper.suffix(), record.key.suffix())
     };
-    let bytes = page.as_bytes().as_ptr_range();
+    let base: *const u8 = page.as_atomic().as_ptr().cast();
+    let end = base.wrapping_add(page.as_atomic().len());
     for part in [lower, upper, record] {
-        assert!(bytes.contains(&part.as_ptr()));
+        assert!((base..end).contains(&part.as_ptr()));
     }
     // Fences compare with full-key inputs by logical bytes.
     let Some(fences) = page.fences() else {
@@ -382,17 +388,17 @@ fn constructor_selects_the_longest_common_fence_prefix() {
             let mut storage = vec![0xa5; capacity];
             let page = Page::init_with_fences(&mut storage, fences).unwrap();
             let bytes = page.as_bytes();
-            assert_eq!(usize::from(read_u16(bytes, 6)), prefix_len);
+            assert_eq!(usize::from(read_u16(&bytes, 6)), prefix_len);
             let mut stored = 0;
             for (index, fence, omitted) in [(0, fences.lower, 0), (1, fences.upper, prefix_len)] {
                 let slot = 32 + 8 * index;
                 let Fence::Key(key) = fence else {
-                    assert_eq!(read_u16(bytes, slot), u16::MAX - 1 + index as u16);
+                    assert_eq!(read_u16(&bytes, slot), u16::MAX - 1 + index as u16);
                     continue;
                 };
-                let offset = usize::from(read_u16(bytes, slot));
+                let offset = usize::from(read_u16(&bytes, slot));
                 let suffix = &key[omitted..];
-                assert_eq!(usize::from(read_u16(bytes, slot + 2)), key.len());
+                assert_eq!(usize::from(read_u16(&bytes, slot + 2)), key.len());
                 assert_eq!(&bytes[offset..offset + suffix.len()], suffix);
                 assert_eq!(
                     &bytes[slot + 6..slot + 8],

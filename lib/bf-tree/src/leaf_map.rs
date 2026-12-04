@@ -116,9 +116,9 @@ impl LeafEntry {
                 page: mini.as_ref(),
                 refs: &mini.refs,
             },
-            CachedBlock::Full { block, .. } => Residency::Full(
-                zerocopy::FromBytes::ref_from_bytes(block.as_ref()).expect("a full page"),
-            ),
+            CachedBlock::Full { block, .. } => {
+                Residency::Full(Page::from_atomic(block.as_atomic_bytes()))
+            }
             CachedBlock::None => Residency::Base,
         }
     }
@@ -225,9 +225,7 @@ impl LeafWrite<'_> {
     /// depends on a full page's content.
     pub(super) fn full_mut(&mut self) -> Option<&mut Page> {
         match &mut self.entry.cached {
-            CachedBlock::Full { block, .. } => {
-                Some(zerocopy::FromBytes::mut_from_bytes(block.as_mut()).expect("a full page"))
-            }
+            CachedBlock::Full { block, .. } => Some(Page::from_bytes_mut(block.as_mut())),
             CachedBlock::Mini(_) | CachedBlock::None => None,
         }
     }
@@ -522,10 +520,9 @@ impl LeafMap {
             other => TreeError::Page(other),
         };
         if cfg!(debug_assertions) {
-            Page::validate(buf).map_err(corrupt)?;
+            Page::validate_bytes(buf).map_err(corrupt)?;
         }
-        Page::check_header(buf, buf.len()).map_err(corrupt)?;
-        let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(buf).expect("checked above");
+        let page = Page::check_header(buf, buf.len()).map_err(corrupt)?;
         if page.leaf() != Some(id) {
             return Err(TreeError::CorruptLeaf {
                 id,
@@ -560,8 +557,10 @@ impl LeafMap {
                 self.entry(*id)?.try_read().is_none(),
                 "the caller holds the leaf's exclusive lock"
             );
-            let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(bytes)
-                .map_err(|_| TreeError::Page(PageError::Corrupt("buffer is not a page")))?;
+            if bytes.len() < 32 {
+                return Err(TreeError::Page(PageError::Corrupt("buffer is not a page")));
+            }
+            let page = Page::from_bytes_mut(bytes);
             page.set_write_seq(seq);
             page.set_leaf(Some(*id))?;
             page.seal(); // last: the checksum covers the stamps
@@ -713,9 +712,7 @@ impl LeafMap {
     pub(super) fn mini_copy(&self, id: LeafId) -> Option<Vec<u8>> {
         let leaf = self.read(id).ok()?;
         match leaf.residency() {
-            Residency::Mini { page, .. } => {
-                Some(zerocopy::IntoBytes::as_bytes(page.page()).to_vec())
-            }
+            Residency::Mini { page, .. } => Some(Self::copy_page_bytes(page.page())),
             Residency::Full(_) | Residency::Base => None,
         }
     }
@@ -727,11 +724,18 @@ impl LeafMap {
         // A full page is the leaf's current base page, possibly newer than
         // the store.
         if let Residency::Full(page) = leaf.residency() {
-            return Ok(zerocopy::IntoBytes::as_bytes(page).to_vec());
+            return Ok(Self::copy_page_bytes(page));
         }
         let mut bytes = vec![0; self.store.page_size()];
         self.load_base(&leaf, &mut bytes)?;
         Ok(bytes)
+    }
+
+    fn copy_page_bytes(page: &Page) -> Vec<u8> {
+        page.as_atomic()
+            .iter()
+            .map(|byte| byte.load(std::sync::atomic::Ordering::Relaxed))
+            .collect()
     }
 
     /// Overwrite leaf `id`'s base page under its exclusive lock, without

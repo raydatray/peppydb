@@ -1,4 +1,4 @@
-use zerocopy::FromBytes;
+use std::sync::atomic::AtomicU8;
 
 use bf_tree_circular_buffer::Block;
 use bf_tree_page::{Page, PageError, RecordRef, RecordState, UpsertOutcome};
@@ -34,15 +34,14 @@ pub enum Lookup<'a> {
 }
 
 impl<'a> MiniPage<'a> {
-    /// View bytes that hold a mini-page. Panics if they are too short for a
-    /// page header.
-    pub fn from_bytes(bytes: &'a [u8]) -> Self {
-        Self(Page::ref_from_bytes(bytes).expect("mini-page bytes hold a page header"))
+    /// View atomic bytes that hold a mini-page.
+    pub fn from_atomic(bytes: &'a [AtomicU8]) -> Self {
+        Self(Page::from_atomic(bytes))
     }
 
     /// View a circular-buffer block that holds a mini-page.
     pub fn from_block(block: &'a Block) -> Self {
-        Self::from_bytes(block.as_ref())
+        Self(Page::from_atomic(block.as_atomic_bytes()))
     }
 
     pub fn page(self) -> &'a Page {
@@ -103,7 +102,7 @@ impl<'a> MiniPageMut<'a> {
     }
 
     pub fn from_bytes_mut(bytes: &'a mut [u8]) -> Self {
-        Self(Page::mut_from_bytes(bytes).expect("mini-page bytes hold a page header"))
+        Self(Page::from_bytes_mut(bytes))
     }
 
     pub fn from_block(block: &'a mut Block) -> Self {

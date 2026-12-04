@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use bf_tree_store::FileStore;
-use zerocopy::IntoBytes;
 
 const VALUE_LEN: usize = 1000;
 const PER_LEAF: u64 = 3;
@@ -94,7 +93,7 @@ fn write_store(path: &PathBuf, config: TreeConfig, leaves: u64) -> u64 {
         for key in first..first + PER_LEAF {
             page.try_insert(&key.to_be_bytes(), &value).unwrap();
         }
-        file.write_all(page.as_bytes()).unwrap();
+        file.write_all(page.as_bytes_mut()).unwrap();
     }
     let file = file.into_inner().unwrap();
     file.sync_all().unwrap();

@@ -2,7 +2,12 @@ use super::*;
 
 #[test]
 fn initialize_all_capacities_on_unaligned_buffers() {
-    for capacity in (64..=4096).step_by(64) {
+    let capacities: Vec<usize> = if cfg!(miri) {
+        vec![64, 128]
+    } else {
+        (64..=4096).step_by(64).collect()
+    };
+    for capacity in capacities {
         // Offset by one byte so the header's u64 fields are misaligned.
         let mut storage = vec![0xa5; capacity + 1];
         let page = Page::init(&mut storage[1..]).unwrap();
@@ -179,7 +184,7 @@ fn the_write_sequence_round_trips_and_survives_rebuilds() {
 
     page.seal();
     assert_eq!(
-        crate::raw_header_stamps(page.as_bytes()),
+        crate::raw_header_stamps(&page.as_bytes()),
         Some((41, Some(LeafId::new(6).unwrap())))
     );
     assert_eq!(

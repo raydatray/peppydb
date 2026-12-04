@@ -20,6 +20,7 @@ fn lookup_worked_byte_fixture() {
     for (key, value) in [(b"10", b"dog"), (b"20", b"owl"), (b"30", b"cat")] {
         assert_eq!(page.get(key), Ok(Some(live(key, value))));
     }
+    let expected_ptr: *const u8 = page.as_atomic()[115..].as_ptr().cast();
     assert_eq!(
         page.get(b"20")
             .unwrap()
@@ -28,7 +29,7 @@ fn lookup_worked_byte_fixture() {
             .value()
             .unwrap()
             .as_ptr(),
-        page.as_bytes()[115..].as_ptr()
+        expected_ptr
     );
     for key in [b"01".as_slice(), b"15", b"25", b"40", b"20\0"] {
         assert_eq!(page.get(key), Ok(None));
@@ -164,10 +165,8 @@ fn iterate_borrowed_records_in_key_order() {
             assert_eq!(actual, live(key, value));
             let offset = usize::from(read_u16(page.as_bytes(), 32 + index * 8));
             assert_eq!(actual.key.prefix(), b"");
-            assert_eq!(
-                actual.key.suffix().as_ptr(),
-                page.as_bytes()[offset..].as_ptr()
-            );
+            let expected_ptr: *const u8 = page.as_atomic()[offset..].as_ptr().cast();
+            assert_eq!(actual.key.suffix().as_ptr(), expected_ptr);
             assert_eq!(
                 actual.state.value().unwrap().as_ptr(),
                 page.get(key)
@@ -319,6 +318,7 @@ fn ranges_on_empty_pages_obey_bound_ordering_only() {
     );
 }
 
+#[cfg(not(miri))]
 #[test]
 fn preview_comparisons_match_full_key_ordering() {
     let mut keys: Vec<_> = (0..=255).map(|byte| vec![byte]).collect();
@@ -340,7 +340,8 @@ fn preview_comparisons_match_full_key_ordering() {
     let mut queries = keys.clone();
     queries.extend([vec![], vec![0; 8], vec![0xff; 8], b"abcd".to_vec()]);
     let before = page.as_bytes().to_vec();
-    for (slot, stored) in page.slots().iter().zip(&keys) {
+    let slots = page.slots();
+    for (slot, stored) in slots.iter().zip(&keys) {
         for query in &queries {
             assert_eq!(
                 page.compare_suffix(slot, query),

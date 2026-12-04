@@ -8,7 +8,7 @@ fn a_new_mini_page_is_empty_and_unfenced() {
     let mini = MiniPageMut::init(&mut bytes);
     assert!(mini.page().is_empty());
     assert!(mini.page().fences().is_none());
-    assert!(MiniPage::from_bytes(&bytes).page().is_empty());
+    assert!(MiniPageMut::from_bytes_mut(&mut bytes).page().is_empty());
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn lookup_marking_answers_per_kind_and_marks_exactly_the_hit_slot() {
     page.try_insert_record(b"c", RecordState::Cache(b"3"))
         .unwrap();
     page.try_insert_record(b"d", RecordState::Phantom).unwrap();
-    let mini = MiniPage::from_bytes(&bytes);
+    let mini = MiniPageMut::from_bytes_mut(&mut bytes);
 
     let cases = [
         (&b"a"[..], Lookup::Found(b"1"), Some(0)),
@@ -34,7 +34,7 @@ fn lookup_marking_answers_per_kind_and_marks_exactly_the_hit_slot() {
     ];
     for (key, answer, slot) in cases {
         let refs = RefBits::default();
-        assert_eq!(mini.lookup_marking(&refs, key), answer);
+        assert_eq!(mini.as_ref().lookup_marking(&refs, key), answer);
         let set: Vec<_> = (0..512).filter(|&i| refs.is_set(i)).collect();
         assert_eq!(set, slot.into_iter().collect::<Vec<_>>(), "key {key:?}");
     }

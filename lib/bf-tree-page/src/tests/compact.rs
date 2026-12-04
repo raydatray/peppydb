@@ -69,9 +69,8 @@ fn compaction_reclaims_deleted_values_and_preserves_metadata() {
         page.try_insert_record(key, state).unwrap();
     }
     page.try_upsert(b"b", RecordState::Delete).unwrap();
-    page.header
-        .count_and_flags
-        .set(page.header.count_and_flags.get() | 0x3000);
+    let flags = page.header().count_and_flags.get() | 0x3000;
+    page.header_mut().count_and_flags.set(flags);
     page.as_mut_bytes()[16..32].fill(0xa5);
     page.remove(b"a").unwrap();
     let metadata = page.as_bytes()[6..32].to_vec();

@@ -172,6 +172,7 @@ fn every_state_can_exactly_fill_a_page() {
     }
 }
 
+#[cfg(not(miri))]
 #[test]
 fn upsert_all_state_transitions_and_sizes() {
     for old in [

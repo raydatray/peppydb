@@ -11,7 +11,6 @@ bf-tree-circular-buffer = { path = "../bf-tree-circular-buffer" }
 bf-tree-node-id = { path = "../bf-tree-node-id" }
 bf-tree-page = { path = "../bf-tree-page" }
 thiserror.workspace = true
-zerocopy.workspace = true
 
 [lints]
 workspace = true

@@ -7,6 +7,7 @@
 #![allow(unsafe_code)]
 
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicU8;
 
 use super::slab::Slab;
 use super::{BLOCK_HEADER_BYTES, Victim};
@@ -78,6 +79,17 @@ impl Block {
     /// Payload length.
     pub(super) fn len(&self) -> usize {
         self.len as usize
+    }
+
+    /// View the payload as atomic bytes for concurrent shared-lock bit updates
+    /// (such as mini-page slot reference bits).
+    pub fn as_atomic_bytes(&self) -> &[AtomicU8] {
+        let ptr: *const AtomicU8 = self.ptr.as_ptr().cast();
+        // SAFETY: `[ptr, ptr + len)` lies in the slab (checked in `new`), the
+        // slab outlives every block, its bytes are initialized, no other handle
+        // covers the payload range, and `&self` excludes `&mut Block`.
+        // `AtomicU8` has the same size and alignment (1) as `u8`.
+        unsafe { std::slice::from_raw_parts(ptr, self.len as usize) }
     }
 }
 
