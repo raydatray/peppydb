@@ -1,7 +1,11 @@
 use std::sync::atomic::AtomicU8;
 
+use bf_tree_node_id::LeafId;
+use zerocopy::FromBytes;
+
 use super::layout::{
-    COUNT_MASK, HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, LOW_INFINITY, SLOT_BYTES, Slot,
+    COUNT_MASK, CRC_RANGE, HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, Header, LOW_INFINITY, NO_LEAF,
+    SLOT_BYTES, Slot,
 };
 use super::{Fence, Page, PageError, RecordKind};
 
@@ -33,18 +37,7 @@ impl Page {
         Self::check_capacity(capacity).map_err(|_| corrupt("illegal capacity"))?;
 
         let page = Self::from_atomic(bytes);
-        if page.capacity() != capacity {
-            return Err(corrupt("capacity field differs from the buffer length"));
-        }
-
-        let flags = page.header().count_and_flags.get() & !COUNT_MASK;
-        if flags & !HAS_FENCES != 0 {
-            return Err(corrupt("unknown header flags"));
-        }
-
-        if page.header().reserved.get() != 0 {
-            return Err(corrupt("reserved header bytes are nonzero"));
-        }
+        page.check_header_common(capacity)?;
 
         let count = page.slot_count();
         let directory_end = HEADER_BYTES + count * SLOT_BYTES;
@@ -72,9 +65,10 @@ impl Page {
                 continue;
             }
 
-            let omitted = match is_fence && index == 0 {
-                true => 0,
-                false => prefix_len,
+            let omitted = if is_fence && index == 0 {
+                0
+            } else {
+                prefix_len
             };
             if slot.key_len() < omitted {
                 return Err(corrupt("key shorter than the page prefix"));
@@ -117,11 +111,7 @@ impl Page {
         }
 
         payloads.sort_unstable_by_key(|payload| payload.start);
-        let overlapping = payloads
-            .iter()
-            .zip(payloads.iter().skip(1))
-            .any(|(a, b)| a.end > b.start);
-        if overlapping {
+        if payloads.windows(2).any(|pair| pair[0].end > pair[1].start) {
             return Err(corrupt("payloads overlap"));
         }
 
@@ -149,28 +139,41 @@ impl Page {
         if bytes.len() != capacity {
             return Err(corrupt("buffer length differs from the page size"));
         }
+
         Self::check_capacity(capacity).map_err(|_| corrupt("illegal capacity"))?;
 
         let page = Self::from_bytes_mut(bytes);
-        if page.capacity() != capacity {
-            return Err(corrupt("capacity field differs from the buffer length"));
-        }
-        let flags = page.header().count_and_flags.get() & !COUNT_MASK;
-        if flags & !HAS_FENCES != 0 {
-            return Err(corrupt("unknown header flags"));
-        }
+        let flags = page.check_header_common(capacity)?;
         if flags & HAS_FENCES == 0 || page.slot_count() < 2 {
             return Err(corrupt("page has no fences"));
         }
-        if page.header().reserved.get() != 0 {
-            return Err(corrupt("reserved header bytes are nonzero"));
-        }
+
         let gap_end = HEADER_BYTES + page.slot_count() * SLOT_BYTES + page.free_bytes();
         if gap_end > capacity {
             return Err(corrupt("slot directory and free gap do not fit"));
         }
 
         Ok(page)
+    }
+
+    /// Header invariants shared by [`Page::validate`] and [`Page::check_header`].
+    /// Returns the masked header flag bits.
+    fn check_header_common(&self, capacity: usize) -> Result<u16, PageError> {
+        let corrupt = PageError::Corrupt;
+        if self.capacity() != capacity {
+            return Err(corrupt("capacity field differs from the buffer length"));
+        }
+
+        let flags = self.header().count_and_flags.get() & !COUNT_MASK;
+        if flags & !HAS_FENCES != 0 {
+            return Err(corrupt("unknown header flags"));
+        }
+
+        if self.header().reserved.get() != 0 {
+            return Err(corrupt("reserved header bytes are nonzero"));
+        }
+
+        Ok(flags)
     }
 
     /// With fences, the first two slots must be the fence pair; each fence is
@@ -237,11 +240,7 @@ impl Page {
     /// Records must be strictly increasing and inside the fences.
     fn check_record_order(&self) -> Result<(), PageError> {
         let corrupt = PageError::Corrupt;
-        let sorted = self
-            .iter()
-            .zip(self.iter().skip(1))
-            .all(|(a, b)| a.key < b.key);
-        if !sorted {
+        if !self.iter().is_sorted_by(|a, b| a.key < b.key) {
             return Err(corrupt("record keys are not strictly increasing"));
         }
 
@@ -254,6 +253,7 @@ impl Page {
             {
                 return Err(corrupt("record below the lower fence"));
             }
+
             if let Fence::Key(upper) = fences.upper
                 && last >= upper
             {
@@ -263,4 +263,35 @@ impl Page {
 
         Ok(())
     }
+}
+
+/// Whether `bytes`, a stored page that may be damaged, carries a matching
+/// checksum. Reads only the `crc` field and the bytes, never the capacity, so
+/// it is safe on any buffer of at least `HEADER_BYTES` bytes.
+pub fn verify_stored_checksum(bytes: &[u8]) -> bool {
+    let Some(stored) = bytes.get(CRC_RANGE) else {
+        return false;
+    };
+
+    u32::from_le_bytes(stored.try_into().expect("four bytes")) == checksum(bytes)
+}
+
+/// The write sequence and leaf stamp from the raw header of stored bytes that
+/// may be damaged, without any check: `(write_seq, leaf)`. `None` if `bytes`
+/// is shorter than a header. A zero header reads as `(0, Some(LeafId(0)))`.
+pub fn raw_header_stamps(bytes: &[u8]) -> Option<(u64, Option<LeafId>)> {
+    let (header, _) = Header::ref_from_prefix(bytes).ok()?;
+    let leaf = match header.leaf.get() {
+        NO_LEAF => None,
+        raw => LeafId::new(u64::from(raw)),
+    };
+
+    Some((header.write_seq.get(), leaf))
+}
+
+/// CRC32C of `bytes` with the `crc` field taken as zero.
+pub(crate) fn checksum(bytes: &[u8]) -> u32 {
+    let crc = crc32c::crc32c(&bytes[..CRC_RANGE.start]);
+    let crc = crc32c::crc32c_append(crc, &[0; 4]);
+    crc32c::crc32c_append(crc, &bytes[CRC_RANGE.end..])
 }
