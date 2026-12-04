@@ -479,7 +479,6 @@ impl Page {
         }
     }
 }
-
 impl fmt::Debug for Page {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Page")
@@ -487,23 +486,5 @@ impl fmt::Debug for Page {
             .field("len", &self.len())
             .field("free_bytes", &self.free_bytes())
             .finish()
-    }
-}
-
-#[cfg(test)]
-impl Page {
-    pub(crate) fn as_bytes(&self) -> Vec<u8> {
-        self.0
-            .iter()
-            .map(|byte| byte.load(Ordering::Relaxed))
-            .collect()
-    }
-
-    pub(crate) fn as_mut_bytes(&mut self) -> &mut [u8] {
-        self.as_bytes_mut()
-    }
-
-    pub(crate) fn slots(&self) -> Vec<Slot> {
-        (0..self.slot_count()).map(|i| self.slot(i)).collect()
     }
 }

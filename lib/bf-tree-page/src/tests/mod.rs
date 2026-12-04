@@ -1,18 +1,21 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 use super::*;
 
-mod compact;
-mod fence;
-mod key;
-mod layout;
-mod merge;
+mod merge_split;
 mod model;
-mod prefix;
-mod read;
-mod split;
+mod unit;
 mod validate;
-mod write;
+
+impl Page {
+    pub(crate) fn as_bytes(&self) -> Vec<u8> {
+        self.as_atomic()
+            .iter()
+            .map(|byte| byte.load(Ordering::Relaxed))
+            .collect()
+    }
+}
 
 // Tests decode raw byte offsets rather than `Header` and `Slot`, so they
 // check the structs against the documented format independently.

@@ -570,7 +570,7 @@ impl Page {
     }
 
     /// Reject empty and out-of-range keys. Out-of-range keys are errors, not misses.
-    pub(crate) fn check_key<'k>(&self, key: impl Into<KeyRef<'k>>) -> Result<(), PageError> {
+    fn check_key<'k>(&self, key: impl Into<KeyRef<'k>>) -> Result<(), PageError> {
         let key = key.into();
         if key.is_empty() {
             return Err(PageError::EmptyKey);
@@ -587,7 +587,7 @@ impl Page {
     }
 
     /// `Ok(index)` if `key` is stored, else `Err(insertion index)`.
-    pub(crate) fn search(&self, key: &[u8]) -> Result<usize, usize> {
+    fn search(&self, key: &[u8]) -> Result<usize, usize> {
         let prefix = self.prefix();
         match key.strip_prefix(prefix) {
             Some(query) => {
@@ -683,18 +683,6 @@ impl Page {
             .header_mut()
             .remaining_size
             .set((end - HEADER_BYTES - count * SLOT_BYTES) as u16);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn write_seq(&self) -> u64 {
-        self.header().write_seq.get()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn compare_suffix(&self, slot: &Slot, query: &[u8]) -> Ordering {
-        u16::from_be_bytes(slot.preview)
-            .cmp(&u16::from_be_bytes(Slot::preview_bytes(query)))
-            .then_with(|| self.payload_slice(self.suffix_range(slot)).cmp(query))
     }
 }
 
