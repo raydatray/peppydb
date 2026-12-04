@@ -102,13 +102,9 @@ impl Page {
         records: impl Iterator<Item = RecordRef<'a>>,
     ) {
         let page = Page::init_with_fences(image, fences).expect("selection budgeted the fences");
-        let mut key = Vec::new();
 
         for record in records {
-            key.clear();
-            key.extend(record.key.bytes());
-            page.upsert(&key, record.state)
-                .expect("selection budgeted every record");
+            page.push_record(record);
         }
 
         let src = self.header();

@@ -1,5 +1,5 @@
 use super::layout::{COUNT_MASK, HEADER_BYTES, MAX_KEY_LEN, MAX_VALUE_LEN, SLOT_BYTES, Slot};
-use super::{Page, PageError, RecordKind, RecordState};
+use super::{KeyRef, Page, PageError, RecordKind, RecordRef, RecordState};
 
 impl Page {
     /// Insert or replace `key` using existing storage and the contiguous free
@@ -30,7 +30,7 @@ impl Page {
         let record = match self.search(key) {
             Ok(record) => record,
             Err(record) => {
-                self.insert_at(record, key, state, needed)?;
+                self.insert_at(record, KeyRef::from(key), state, needed)?;
                 return Ok(UpsertOutcome::Inserted);
             }
         };
@@ -75,13 +75,23 @@ impl Page {
         Ok(UpsertOutcome::Replaced)
     }
 
+    /// Append a pre-validated, strictly-ordered record to the end of this page
+    /// in `O(1)` time without searching. Used by merge/split rebuilds.
+    pub(crate) fn push_record(&mut self, record: RecordRef<'_>) {
+        let value_len = record.state.value().map_or(0, <[u8]>::len);
+        let needed = SLOT_BYTES + (record.key.len() - self.prefix_len()) + value_len;
+        self.insert_at(self.len(), record.key, record.state, needed)
+            .expect("selection budgeted every record");
+    }
+
     /// Bytes for a new slot, stored suffix, and value. After `check_key`, the
     /// key starts with the prefix, so the suffix length cannot underflow.
-    pub(crate) fn record_size(
+    pub(crate) fn record_size<'k>(
         &self,
-        key: &[u8],
+        key: impl Into<KeyRef<'k>>,
         state: RecordState<'_>,
     ) -> Result<usize, PageError> {
+        let key = key.into();
         self.check_key(key)?;
 
         let value_len = state.value().map_or(0, <[u8]>::len);
@@ -100,7 +110,7 @@ impl Page {
     fn insert_at(
         &mut self,
         index: usize,
-        key: &[u8],
+        key: KeyRef<'_>,
         state: RecordState<'_>,
         needed: usize,
     ) -> Result<(), PageError> {
@@ -118,11 +128,11 @@ impl Page {
         let payload_start = HEADER_BYTES + count * SLOT_BYTES + free;
         let offset = payload_start - (needed - SLOT_BYTES);
         let omitted = self.prefix_len();
-        let suffix = &key[omitted..];
+        let suffix = key.skip(omitted);
         let value_start = offset + suffix.len();
 
         let bytes = self.as_bytes_mut();
-        bytes[offset..value_start].copy_from_slice(suffix);
+        suffix.copy_into(&mut bytes[offset..value_start]);
         bytes[value_start..payload_start].copy_from_slice(value);
 
         let slots = self.slots_mut_with_len(count + 1);

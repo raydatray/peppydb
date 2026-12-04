@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use super::RecordKind;
+use super::{KeyRef, RecordKind};
 
 pub(super) const HEADER_BYTES: usize = 32;
 pub(super) const SLOT_BYTES: usize = 8;
@@ -86,17 +86,16 @@ const _: () = assert!(size_of::<Slot>() == SLOT_BYTES);
 impl Slot {
     /// Encode an entry that omits the first `omitted` key bytes.
     /// Preflight must bound both lengths.
-    pub(super) fn new(
+    pub(super) fn new<'k>(
         offset: u16,
-        key: &[u8],
+        key: impl Into<KeyRef<'k>>,
         omitted: usize,
         value_len: u16,
         kind: RecordKind,
     ) -> Self {
-        let stored = &key[omitted..];
-        let mut preview = [0; PREVIEW_BYTES];
-        let len = stored.len().min(PREVIEW_BYTES);
-        preview[..len].copy_from_slice(&stored[..len]);
+        let key = key.into();
+        let stored = key.skip(omitted);
+        let preview = Self::preview_bytes(stored);
 
         Self {
             offset: U16::new(offset),
@@ -104,6 +103,15 @@ impl Slot {
             ref_and_value_len: U16::new(value_len),
             preview,
         }
+    }
+
+    /// First `PREVIEW_BYTES` of a stored suffix, zero-padded on the right.
+    pub(super) fn preview_bytes<'k>(stored: impl Into<KeyRef<'k>>) -> [u8; PREVIEW_BYTES] {
+        let mut preview = [0; PREVIEW_BYTES];
+        for (dst, byte) in preview.iter_mut().zip(stored.into().bytes()) {
+            *dst = byte;
+        }
+        preview
     }
 
     pub(super) fn from_bytes(bytes: [u8; SLOT_BYTES]) -> Self {

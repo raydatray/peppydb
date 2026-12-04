@@ -104,7 +104,7 @@ impl Page {
         };
 
         let slot = match fence {
-            Fence::Unbounded => Slot::new(sentinel, b"", 0, 0, RecordKind::Insert),
+            Fence::Unbounded => Slot::new(sentinel, b"".as_slice(), 0, 0, RecordKind::Insert),
             Fence::Key(key) => {
                 let stored = &key[omitted..];
                 self.as_bytes_mut()[offset..offset + stored.len()].copy_from_slice(stored);
@@ -143,12 +143,12 @@ impl Page {
     }
 
     /// Reject empty and out-of-range keys. Out-of-range keys are errors, not misses.
-    pub(crate) fn check_key(&self, key: &[u8]) -> Result<(), PageError> {
+    pub(crate) fn check_key<'k>(&self, key: impl Into<KeyRef<'k>>) -> Result<(), PageError> {
+        let key = key.into();
         if key.is_empty() {
             return Err(PageError::EmptyKey);
         }
 
-        let key = KeyRef::from(key);
         if let Some(fences) = self.fences()
             && (fences.lower.key().is_some_and(|lower| key < lower)
                 || fences.upper.key().is_some_and(|upper| key >= upper))
