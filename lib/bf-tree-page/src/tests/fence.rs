@@ -138,7 +138,10 @@ fn fence_initialization_errors_preserve_input_and_precedence() {
     .unwrap();
     assert_eq!(page.free_bytes(), 0);
     let before = page.as_bytes().to_vec();
-    assert_eq!(page.try_insert(b"b", b""), Err(PageError::RecordTooLarge));
+    assert_eq!(
+        page.upsert(b"b", RecordState::Insert(b"")),
+        Err(PageError::RecordTooLarge)
+    );
     assert_eq!(page.as_bytes(), before);
 }
 
@@ -158,11 +161,11 @@ fn all_point_operations_enforce_half_open_fences_before_size() {
         &page.as_bytes()[32..48],
         &[63, 0, 1, 0, 0, 0, b'a', 0, 62, 0, 1, 0, 0, 0, b'z', 0]
     );
-    page.try_insert(b"a", b"12345").unwrap();
+    page.upsert(b"a", RecordState::Insert(b"12345")).unwrap();
     assert_eq!(page.free_bytes(), 0);
     assert_eq!(page.len(), 1);
-    assert_eq!(page.get(b"a"), Ok(Some(live(b"a", b"12345"))));
-    assert_eq!(page.get(b"b"), Ok(None));
+    assert_eq!(page.get(b"a"), Some(live(b"a", b"12345")));
+    assert_eq!(page.get(b"b"), None);
     for (key, error) in [
         (b"".as_slice(), PageError::EmptyKey),
         (b"\0", PageError::KeyOutOfRange),
@@ -170,35 +173,31 @@ fn all_point_operations_enforce_half_open_fences_before_size() {
         (b"zz", PageError::KeyOutOfRange),
     ] {
         let before = page.as_bytes().to_vec();
-        assert_eq!(page.get(key), Err(error));
-        assert_eq!(page.try_insert(key, &[0; 64]), Err(error));
-        assert_eq!(page.try_insert_record(key, RecordState::Delete), Err(error));
-        assert_eq!(
-            page.try_upsert(key, RecordState::Cache(&[0; 64])),
-            Err(error)
-        );
+        assert_eq!(page.get(key), None);
+        assert_eq!(page.upsert(key, RecordState::Insert(&[0; 64])), Err(error));
+        assert_eq!(page.upsert(key, RecordState::Delete), Err(error));
+        assert_eq!(page.upsert(key, RecordState::Cache(&[0; 64])), Err(error));
         assert_eq!(page.remove(key), Err(error));
         assert_eq!(page.as_bytes(), before);
     }
     let before = page.as_bytes().to_vec();
     assert_eq!(
-        page.try_upsert(b"a", RecordState::Insert(&[0; 6])),
+        page.upsert(b"a", RecordState::Insert(&[0; 6])),
         Err(PageError::RecordTooLarge)
     );
     assert_eq!(
-        page.try_insert(b"a", &[0; 6]),
-        Err(PageError::RecordTooLarge)
+        page.upsert(b"b", RecordState::Insert(b"")),
+        Err(PageError::PageFull)
     );
-    assert_eq!(page.try_insert(b"b", b""), Err(PageError::PageFull));
     assert_eq!(page.as_bytes(), before);
-    page.try_upsert(b"a", RecordState::Delete).unwrap();
+    page.upsert(b"a", RecordState::Delete).unwrap();
     let fences: Fences<&[u8]> = Fences {
         lower: Fence::Key(b"a"),
         upper: Fence::Key(b"z"),
     };
     assert_eq!(page.compact(), 5);
     assert_eq!(page.fences(), Some(logical(fences)));
-    assert_eq!(page.get(b"a").unwrap().unwrap().state, RecordState::Delete);
+    assert_eq!(page.get(b"a").unwrap().state, RecordState::Delete);
     assert_eq!(page.remove(b"a"), Ok(true));
     assert!(page.is_empty());
     assert_eq!(page.reclaimable_bytes(), 1);
@@ -218,7 +217,11 @@ fn finite_empty_upper_fence_accepts_no_nonempty_records() {
         },
     )
     .unwrap();
-    assert_eq!(page.get(b"a"), Err(PageError::KeyOutOfRange));
+    assert_eq!(page.get(b"a"), None);
+    assert_eq!(
+        page.upsert(b"a", RecordState::Insert(b"")),
+        Err(PageError::KeyOutOfRange)
+    );
     let mut storage = [0; 64];
     let page = Page::init(&mut storage).unwrap();
     assert_eq!(page.fences(), None);
@@ -235,7 +238,7 @@ fn logical_views_borrow_the_page_rather_than_the_view() {
         },
     )
     .unwrap();
-    page.try_insert(b"acct/123", b"v").unwrap();
+    page.upsert(b"acct/123", RecordState::Insert(b"v")).unwrap();
     let page: &Page = page;
     let (lower, upper, record) = {
         // Each view is a temporary; the returned slices borrow only `page`.
@@ -243,7 +246,7 @@ fn logical_views_borrow_the_page_rather_than_the_view() {
         let (Fence::Key(lower), Fence::Key(upper)) = (fences.lower, fences.upper) else {
             panic!("finite fences");
         };
-        let record = page.get(b"acct/123").unwrap().unwrap();
+        let record = page.get(b"acct/123").unwrap();
         (lower.suffix(), upper.suffix(), record.key.suffix())
     };
     let base: *const u8 = page.as_atomic().as_ptr().cast();
@@ -291,8 +294,8 @@ fn worked_example_initializes_a_compressed_page_with_golden_bytes() {
         ]
     );
     assert_eq!(&page.as_bytes()[117..], b"200acct/100");
-    page.try_insert(b"acct/123", b"x").unwrap();
-    page.try_insert(b"acct/150", b"y").unwrap();
+    page.upsert(b"acct/123", RecordState::Insert(b"x")).unwrap();
+    page.upsert(b"acct/150", RecordState::Insert(b"y")).unwrap();
     assert_eq!(page.free_bytes(), 45);
     let records = [
         (b"acct/123".as_slice(), RecordState::Insert(b"x")),
@@ -433,7 +436,7 @@ fn fences_that_fit_only_after_compression_are_accepted_exactly() {
     assert_eq!(page.fences(), Some(logical(fences)));
     let before = page.as_bytes().to_vec();
     assert_eq!(
-        page.try_insert(b"xxxxxxxxxxxxxxab", b""),
+        page.upsert(b"xxxxxxxxxxxxxxab", RecordState::Insert(b"")),
         Err(PageError::RecordTooLarge)
     );
     assert_eq!(page.as_bytes(), before);

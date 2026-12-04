@@ -10,17 +10,6 @@ use super::split::{Merge, unprefixed_size};
 use super::{Fences, KeyRef, LeafSplit, Page, PageError, RecordKind, RecordRef};
 
 impl Page {
-    /// Whether this fenced page, rebuilt with `batch` applied, fits without a
-    /// split. Holes do not count: a rebuild packs the page.
-    pub fn merge_batch_fits<'b>(
-        &self,
-        batch: impl Iterator<Item = RecordRef<'b>> + Clone,
-    ) -> Result<bool, PageError> {
-        self.check_batch(batch.clone())?;
-
-        Ok(self.merged_size(batch) <= self.record_capacity())
-    }
-
     /// Rebuild this fenced page with `batch` applied. Returns
     /// [`PageError::PageFull`], with the page unchanged, if the result does
     /// not fit. An empty batch leaves the page unchanged.

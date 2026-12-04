@@ -5,13 +5,13 @@
 //!
 //! let mut storage = [0; 128];
 //! let page = Page::init(&mut storage).unwrap();
-//! page.try_insert(b"30", b"cat").unwrap();
-//! page.try_insert(b"10", b"dog").unwrap();
-//! page.try_insert(b"20", b"owl").unwrap();
+//! page.upsert(b"30", RecordState::Insert(b"cat")).unwrap();
+//! page.upsert(b"10", RecordState::Insert(b"dog")).unwrap();
+//! page.upsert(b"20", RecordState::Insert(b"owl")).unwrap();
 //!
 //! // Reads need only a shared reference.
 //! let page: &Page = page;
-//! assert_eq!(page.get(b"20").unwrap().unwrap().state, RecordState::Insert(b"owl"));
+//! assert_eq!(page.get(b"20").unwrap().state, RecordState::Insert(b"owl"));
 //!
 //! // Keys are borrowed logical views; materialize them only when needed.
 //! let records: Vec<_> = page
@@ -25,7 +25,7 @@
 //! ]);
 //! assert!(page.iter().all(|record| record.key.cmp_bytes(b"05").is_gt()));
 //! for record in page {
-//!     assert_eq!(page.get(&record.key.to_vec()), Ok(Some(record)));
+//!     assert_eq!(page.get(&record.key.to_vec()), Some(record));
 //! }
 //! ```
 
@@ -73,8 +73,6 @@ pub enum PageError {
     EmptyKey,
     #[error("record does not fit in an empty page")]
     RecordTooLarge,
-    #[error("key already exists in the page")]
-    DuplicateKey,
     /// The current physical path needs more contiguous space than is available.
     #[error("page has insufficient free space for the record")]
     PageFull,
@@ -131,56 +129,27 @@ impl Page {
         }
     }
 
-    /// Stamp the leaf this page belongs to, or clear it. The field holds 32
-    /// bits, so a raw ID of `u32::MAX` or more is rejected.
-    pub fn set_leaf(&mut self, leaf: Option<LeafId>) -> Result<(), PageError> {
-        let raw = match leaf {
-            None => NO_LEAF,
-            Some(leaf) => u32::try_from(leaf.raw())
-                .ok()
-                .filter(|&raw| raw != NO_LEAF)
-                .ok_or(PageError::LeafIdTooLarge)?,
-        };
-        self.header_mut().leaf.set(raw);
+    /// Stamp `leaf` and `write_seq` into the header and store the page's
+    /// CRC32C checksum. Rejects leaf IDs beyond 32 bits without mutating the
+    /// page. Call as the last mutation before writing a base page to the store.
+    pub fn seal(&mut self, leaf: LeafId, write_seq: u64) -> Result<(), PageError> {
+        let raw = u32::try_from(leaf.raw())
+            .ok()
+            .filter(|&raw| raw != NO_LEAF)
+            .ok_or(PageError::LeafIdTooLarge)?;
+        let header = self.header_mut();
+        header.leaf.set(raw);
+        header.write_seq.set(write_seq);
+        let crc = checksum(self.as_bytes_mut());
+        self.header_mut().crc.set(crc);
         Ok(())
     }
 
     /// The write sequence of the write-through that stored this page, or 0
     /// for a page never stored.
-    pub fn write_seq(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn write_seq(&self) -> u64 {
         self.header().write_seq.get()
-    }
-
-    /// Stamp the write sequence. Call before [`Page::seal`].
-    pub fn set_write_seq(&mut self, seq: u64) {
-        self.header_mut().write_seq.set(seq);
-    }
-
-    /// CRC32C of every byte of the page, with the `crc` field taken as zero.
-    pub fn checksum(&self) -> u32 {
-        let mut scratch = [0; 4096];
-        let bytes = &mut scratch[..self.capacity()];
-        for (dst, src) in bytes.iter_mut().zip(self.as_atomic()) {
-            *dst = src.load(std::sync::atomic::Ordering::Relaxed);
-        }
-        checksum(bytes)
-    }
-
-    /// The `crc` field as stored.
-    pub fn stored_checksum(&self) -> u32 {
-        self.header().crc.get()
-    }
-
-    /// Store [`Page::checksum`] in the `crc` field. Call after every other
-    /// change to the page.
-    pub fn seal(&mut self) {
-        let crc = checksum(self.as_bytes_mut());
-        self.header_mut().crc.set(crc);
-    }
-
-    /// Whether the stored checksum matches the bytes.
-    pub fn verify_checksum(&self) -> bool {
-        self.stored_checksum() == self.checksum()
     }
 
     /// Number of records, including tombstones and phantoms but not fences.
@@ -199,7 +168,7 @@ impl Page {
     }
 
     /// Contiguous free space between the sorted slots and packed payloads.
-    pub fn free_bytes(&self) -> usize {
+    pub(crate) fn free_bytes(&self) -> usize {
         usize::from(self.header().remaining_size.get())
     }
 

@@ -19,7 +19,8 @@ struct Page_(Vec<u8>);
 impl Page_ {
     fn write_seq(&self) -> u64 {
         let mut bytes = self.0.clone();
-        Page::validate_bytes(&mut bytes).unwrap().write_seq()
+        Page::validate_bytes(&mut bytes).unwrap();
+        bf_tree_page::raw_header_stamps(&bytes).unwrap().0
     }
 }
 

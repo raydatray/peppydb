@@ -44,9 +44,7 @@ impl Tree {
             // A full page is the complete leaf.
             // The route was validated under the leaf lock, so the key is in
             // the leaf's fences.
-            Residency::Full(page) => {
-                Some(page.get_routed(key).and_then(|record| record.state.value()))
-            }
+            Residency::Full(page) => Some(page.get(key).and_then(|record| record.state.value())),
             Residency::Base => None,
         };
         let mut hint = None;
@@ -54,7 +52,7 @@ impl Tree {
             Some(value) => f(value),
             None => with_scratch(|scratch| -> Result<_, TreeError> {
                 let page = self.leaves.load_base(&leaf, &mut scratch.page[..n])?;
-                let value = page.get_routed(key).and_then(|record| match record.state {
+                let value = page.get(key).and_then(|record| match record.state {
                     RecordState::Insert(value) => Some(value),
                     _ => None,
                 });

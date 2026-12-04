@@ -18,23 +18,16 @@ fn lookup_worked_byte_fixture() {
     assert!(!page.is_empty());
     assert_eq!(page.free_bytes(), 57);
     for (key, value) in [(b"10", b"dog"), (b"20", b"owl"), (b"30", b"cat")] {
-        assert_eq!(page.get(key), Ok(Some(live(key, value))));
+        assert_eq!(page.get(key), Some(live(key, value)));
     }
     let expected_ptr: *const u8 = page.as_atomic()[115..].as_ptr().cast();
     assert_eq!(
-        page.get(b"20")
-            .unwrap()
-            .unwrap()
-            .state
-            .value()
-            .unwrap()
-            .as_ptr(),
+        page.get(b"20").unwrap().state.value().unwrap().as_ptr(),
         expected_ptr
     );
-    for key in [b"01".as_slice(), b"15", b"25", b"40", b"20\0"] {
-        assert_eq!(page.get(key), Ok(None));
+    for key in [b"01".as_slice(), b"15", b"25", b"40", b"20\0", b""] {
+        assert_eq!(page.get(key), None);
     }
-    assert_eq!(page.get(b""), Err(PageError::EmptyKey));
     assert_eq!(page.as_bytes(), before);
 }
 
@@ -58,10 +51,10 @@ fn lookup_prefixes_preview_collisions_and_empty_values() {
         (b"ab", b""),
         (b"abc", b"Z"),
     ] {
-        assert_eq!(page.get(key), Ok(Some(live(key, value))));
+        assert_eq!(page.get(key), Some(live(key, value)));
     }
     for key in [b"\0\0\0".as_slice(), b"a", b"abb", b"abcd", b"\xff"] {
-        assert_eq!(page.get(key), Ok(None));
+        assert_eq!(page.get(key), None);
     }
 }
 
@@ -107,7 +100,7 @@ fn slot_lengths_exclude_all_kind_bits() {
             state,
         };
         assert_eq!(state.kind(), kind);
-        assert_eq!(page.get(b"k"), Ok(Some(expected)));
+        assert_eq!(page.get(b"k"), Some(expected));
         let mut iter = page.iter();
         assert_eq!(iter.len(), 1);
         assert_eq!(iter.next(), Some(expected));
@@ -123,8 +116,8 @@ fn lookup_empty_page_and_empty_key() {
     let mut storage = [0; 64];
     let page = Page::init(&mut storage).unwrap();
     let before = page.as_bytes().to_vec();
-    assert_eq!(page.get(b"missing"), Ok(None));
-    assert_eq!(page.get(b""), Err(PageError::EmptyKey));
+    assert_eq!(page.get(b"missing"), None);
+    assert_eq!(page.get(b""), None);
     assert_eq!(page.as_bytes(), before);
 }
 
@@ -154,7 +147,7 @@ fn iterate_borrowed_records_in_key_order() {
         let page = Page::init(&mut storage).unwrap();
         for index in order {
             let (key, value) = records[index];
-            page.try_insert(key, value).unwrap();
+            page.upsert(key, RecordState::Insert(value)).unwrap();
         }
         let page: &Page = page;
         let before = page.as_bytes().to_vec();
@@ -169,13 +162,7 @@ fn iterate_borrowed_records_in_key_order() {
             assert_eq!(actual.key.suffix().as_ptr(), expected_ptr);
             assert_eq!(
                 actual.state.value().unwrap().as_ptr(),
-                page.get(key)
-                    .unwrap()
-                    .unwrap()
-                    .state
-                    .value()
-                    .unwrap()
-                    .as_ptr()
+                page.get(key).unwrap().state.value().unwrap().as_ptr()
             );
         }
         assert_eq!(iter.len(), 0);
@@ -240,7 +227,7 @@ fn bounded_iteration_matches_ordered_filtering_with_and_without_fences() {
                 RecordState::Cache(b"value"),
                 RecordState::Phantom,
             ][index % 4];
-            page.try_insert_record(key, state).unwrap();
+            page.upsert(key, state).unwrap();
             model.insert(
                 key,
                 RecordRef {
@@ -335,7 +322,7 @@ fn preview_comparisons_match_full_key_ordering() {
     let mut storage = [0; 4096];
     let page = Page::init(&mut storage).unwrap();
     for key in keys.iter().rev() {
-        page.try_insert(key, b"").unwrap();
+        page.upsert(key, RecordState::Insert(b"")).unwrap();
     }
     let mut queries = keys.clone();
     queries.extend([vec![], vec![0; 8], vec![0xff; 8], b"abcd".to_vec()]);
@@ -355,10 +342,9 @@ fn preview_comparisons_match_full_key_ordering() {
         if !query.is_empty() {
             assert_eq!(
                 page.get(query),
-                Ok(keys
-                    .iter()
+                keys.iter()
                     .find(|key| *key == query)
-                    .map(|key| live(key, b"")))
+                    .map(|key| live(key, b""))
             );
         }
     }
@@ -369,7 +355,7 @@ fn preview_comparisons_match_full_key_ordering() {
 fn unequal_previews_do_not_access_payloads() {
     let mut storage = [0; 64];
     let page = Page::init(&mut storage).unwrap();
-    page.try_insert(b"ab", b"").unwrap();
+    page.upsert(b"ab", RecordState::Insert(b"")).unwrap();
     let mut slot = page.slots()[0];
     // An invalid offset in a local slot makes an accidental payload read panic.
     // The page itself still satisfies the trusted-byte invariant.
@@ -390,27 +376,14 @@ fn routed_lookups_match_checked_ones() {
     )
     .unwrap();
     for key in [&b"b"[..], b"c", b"dd", b"k"] {
-        page.try_insert(key, key).unwrap();
+        page.upsert(key, RecordState::Insert(key)).unwrap();
     }
-    for key in [&b"b"[..], b"bb", b"c", b"dd", b"e", b"k", b"lz"] {
-        assert_eq!(page.get_routed(key), page.get(key).unwrap(), "{key:?}");
+    for key in [&b""[..], b"a", b"bb", b"e", b"m", b"z"] {
+        assert_eq!(page.get(key), None, "{key:?}");
     }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "a routed key is in range")]
-fn a_routed_lookup_outside_the_fences_panics_in_debug_builds() {
-    let mut bytes = vec![0; 256];
-    let page = Page::init_with_fences(
-        &mut bytes,
-        Fences {
-            lower: Fence::Key(&b"b"[..]),
-            upper: Fence::Key(&b"m"[..]),
-        },
-    )
-    .unwrap();
-    let _ = page.get_routed(b"z");
+    for key in [&b"b"[..], b"c", b"dd", b"k"] {
+        assert_eq!(page.get(key), Some(live(key, key)), "{key:?}");
+    }
 }
 
 #[test]
@@ -418,7 +391,7 @@ fn concurrent_get_marking_is_data_race_free() {
     let mut bytes = vec![0; 512];
     let page = Page::init(&mut bytes).unwrap();
     for i in 0..16u8 {
-        page.try_insert_record(&[b'k', i], RecordState::Cache(&[i; 8]))
+        page.upsert(&[b'k', i], RecordState::Cache(&[i; 8]))
             .unwrap();
     }
     let page: &Page = page;

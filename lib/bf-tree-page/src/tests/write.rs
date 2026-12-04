@@ -2,7 +2,7 @@ use super::*;
 
 fn assert_rejected(page: &mut Page, key: &[u8], value: &[u8], error: PageError) {
     let before = page.as_bytes().to_vec();
-    assert_eq!(page.try_insert(key, value), Err(error));
+    assert_eq!(page.upsert(key, RecordState::Insert(value)), Err(error));
     assert_eq!(page.as_bytes(), before);
 }
 
@@ -10,13 +10,13 @@ fn assert_rejected(page: &mut Page, key: &[u8], value: &[u8], error: PageError) 
 fn insert_worked_example_matches_golden_bytes() {
     let mut storage = [0; 128];
     let page = Page::init(&mut storage).unwrap();
-    page.try_insert(b"30", b"cat").unwrap();
+    page.upsert(b"30", RecordState::Insert(b"cat")).unwrap();
     let first_payload = page.as_bytes()[123..].to_vec();
-    page.try_insert(b"10", b"dog").unwrap();
+    page.upsert(b"10", RecordState::Insert(b"dog")).unwrap();
     assert_eq!(&page.as_bytes()[123..], first_payload);
     assert_eq!(page.free_bytes(), 70);
     let old_payloads = page.as_bytes()[118..].to_vec();
-    page.try_insert(b"20", b"owl").unwrap();
+    page.upsert(b"20", RecordState::Insert(b"owl")).unwrap();
     assert_eq!(&page.as_bytes()[118..], old_payloads);
     assert_eq!(page.len(), 3);
     assert_eq!(page.free_bytes(), 57);
@@ -30,9 +30,9 @@ fn insert_worked_example_matches_golden_bytes() {
     );
     assert_eq!(&page.as_bytes()[113..], b"20owl10dog30cat");
     for (key, value) in [(b"10", b"dog"), (b"20", b"owl"), (b"30", b"cat")] {
-        assert_eq!(page.get(key), Ok(Some(live(key, value))));
+        assert_eq!(page.get(key), Some(live(key, value)));
     }
-    assert_eq!(page.get(b"25"), Ok(None));
+    assert_eq!(page.get(b"25"), None);
 }
 
 #[test]
@@ -42,8 +42,8 @@ fn insert_prefixes_zero_bytes_and_empty_values() {
     let mut storage = [0; 128];
     let page = Page::init(&mut storage).unwrap();
     for key in keys {
-        page.try_insert(key, b"").unwrap();
-        assert_eq!(page.get(key), Ok(Some(live(key, b""))));
+        page.upsert(key, RecordState::Insert(b"")).unwrap();
+        assert_eq!(page.get(key), Some(live(key, b"")));
     }
     for (index, key) in sorted.into_iter().enumerate() {
         assert_eq!(page.record_at(index), live(key, b""));
@@ -55,7 +55,6 @@ fn insert_prefixes_zero_bytes_and_empty_values() {
             &[key[0], key.get(1).copied().unwrap_or(0)]
         );
     }
-    assert_rejected(page, b"ab", b"new", PageError::DuplicateKey);
 }
 
 #[test]
@@ -69,13 +68,12 @@ fn exact_fits_and_error_precedence_preserve_bytes() {
     assert_rejected(page, b"k", &too_large, PageError::RecordTooLarge);
     assert_rejected(page, &vec![0; 0x4000], b"", PageError::RecordTooLarge);
     assert_rejected(page, b"k", &vec![0; 0x8000], PageError::RecordTooLarge);
-    page.try_insert(b"k", &value).unwrap();
+    page.upsert(b"k", RecordState::Insert(&value)).unwrap();
     assert_eq!(page.free_bytes(), 0);
     assert_eq!(page.len(), 1);
-    assert_eq!(page.get(b"k"), Ok(Some(live(b"k", &value))));
+    assert_eq!(page.get(b"k"), Some(live(b"k", &value)));
     assert_rejected(page, b"", &too_large, PageError::EmptyKey);
     assert_rejected(page, b"k", &too_large, PageError::RecordTooLarge);
-    assert_rejected(page, b"k", b"", PageError::DuplicateKey);
     assert_rejected(page, b"x", b"", PageError::PageFull);
 }
 
@@ -88,7 +86,7 @@ fn insertion_preserves_flags_and_inactive_metadata() {
     page.as_mut_bytes()[8..32].fill(0xa5);
     let inactive = page.as_bytes()[8..32].to_vec();
     for (index, key) in [b"30", b"10", b"20"].into_iter().enumerate() {
-        page.try_insert(key, b"value").unwrap();
+        page.upsert(key, RecordState::Insert(b"value")).unwrap();
         assert_eq!(page.len(), index + 1);
         assert_eq!(read_u16(page.as_bytes(), 0), 0x3000 | (index + 1) as u16);
         assert_eq!(read_u16(page.as_bytes(), 6), 0);
@@ -110,11 +108,11 @@ fn typed_insertions_preserve_other_bytes() {
         let page = Page::init(&mut storage).unwrap();
         for index in order {
             let key = [b'a' + index as u8];
-            page.try_insert_record(&key, states[index]).unwrap();
+            page.upsert(&key, states[index]).unwrap();
         }
         for (index, state) in states.into_iter().enumerate() {
             let key = [b'a' + index as u8];
-            assert_eq!(page.get(&key).unwrap().unwrap().state, state);
+            assert_eq!(page.get(&key).unwrap().state, state);
             let slot = 32 + index * 8;
             assert_eq!(
                 read_u16(page.as_bytes(), slot + 2),
@@ -127,15 +125,15 @@ fn typed_insertions_preserve_other_bytes() {
             for incoming in states {
                 let before = page.as_bytes().to_vec();
                 assert_eq!(
-                    page.try_insert_record(&key, incoming),
-                    Err(PageError::DuplicateKey)
+                    page.upsert_if(&key, incoming, |_| false),
+                    Ok(UpsertOutcome::Skipped)
                 );
                 assert_eq!(page.as_bytes(), before);
             }
         }
         let before = page.as_bytes().to_vec();
         assert_eq!(
-            page.try_insert_record(b"", RecordState::Delete),
+            page.upsert(b"", RecordState::Delete),
             Err(PageError::EmptyKey)
         );
         assert_eq!(page.as_bytes(), before);
@@ -153,21 +151,14 @@ fn every_state_can_exactly_fill_a_page() {
         let mut storage = [0; 64];
         let page = Page::init(&mut storage).unwrap();
         let key = [b'k'; 24];
-        page.try_insert_record(&key, state).unwrap();
+        page.upsert(&key, state).unwrap();
         assert_eq!(page.free_bytes(), 0);
         let before = page.as_bytes().to_vec();
         assert_eq!(
-            page.try_insert_record(&[b'k'; 25], state),
+            page.upsert(&[b'k'; 25], state),
             Err(PageError::RecordTooLarge)
         );
-        assert_eq!(
-            page.try_insert_record(&key, state),
-            Err(PageError::DuplicateKey)
-        );
-        assert_eq!(
-            page.try_insert_record(b"x", state),
-            Err(PageError::PageFull)
-        );
+        assert_eq!(page.upsert(b"x", state), Err(PageError::PageFull));
         assert_eq!(page.as_bytes(), before);
     }
 }
@@ -190,21 +181,21 @@ fn upsert_all_state_transitions_and_sizes() {
             ] {
                 let mut storage = [0; 128];
                 let page = Page::init(&mut storage).unwrap();
-                page.try_insert(b"a", b"other").unwrap();
-                assert_eq!(page.try_upsert(b"k", old), Ok(UpsertOutcome::Inserted));
+                page.upsert(b"a", RecordState::Insert(b"other")).unwrap();
+                assert_eq!(page.upsert(b"k", old), Ok(UpsertOutcome::Inserted));
                 let free = page.free_bytes();
                 let old_len = old.value().map_or(0, <[u8]>::len);
                 let new_len = new.value().map_or(0, <[u8]>::len);
-                assert_eq!(page.try_upsert(b"k", new), Ok(UpsertOutcome::Replaced));
+                assert_eq!(page.upsert(b"k", new), Ok(UpsertOutcome::Replaced));
                 assert_eq!(page.len(), 2);
                 assert_eq!(
                     page.get(b"k"),
-                    Ok(Some(RecordRef {
+                    Some(RecordRef {
                         key: KeyRef::from(b"k".as_slice()),
                         state: new,
-                    }))
+                    })
                 );
-                assert_eq!(page.get(b"a"), Ok(Some(live(b"a", b"other"))));
+                assert_eq!(page.get(b"a"), Some(live(b"a", b"other")));
                 assert_eq!(usize::from(read_u16(page.as_bytes(), 44)), new_len);
                 assert_eq!(
                     page.free_bytes(),
@@ -220,7 +211,7 @@ fn upsert_all_state_transitions_and_sizes() {
                 );
                 let holes = page.reclaimable_bytes();
                 assert_eq!(page.compact(), holes);
-                assert_eq!(page.get(b"k").unwrap().unwrap().state, new);
+                assert_eq!(page.get(b"k").unwrap().state, new);
             }
         }
     }
@@ -230,9 +221,9 @@ fn upsert_all_state_transitions_and_sizes() {
 fn deletion_on_full_page_clears_value_len_for_compaction() {
     let mut storage = [0; 64];
     let page = Page::init(&mut storage).unwrap();
-    page.try_insert(b"k", &[7; 23]).unwrap();
+    page.upsert(b"k", RecordState::Insert(&[7; 23])).unwrap();
     assert_eq!(
-        page.try_upsert(b"k", RecordState::Delete),
+        page.upsert(b"k", RecordState::Delete),
         Ok(UpsertOutcome::Replaced)
     );
     assert_eq!(page.free_bytes(), 0);
@@ -240,8 +231,8 @@ fn deletion_on_full_page_clears_value_len_for_compaction() {
     assert_eq!(page.reclaimable_bytes(), 23);
     assert_eq!(page.compact(), 23);
     assert_eq!(page.free_bytes(), 23);
-    assert_eq!(page.get(b"k").unwrap().unwrap().state, RecordState::Delete);
-    page.try_upsert(b"k", RecordState::Phantom).unwrap();
+    assert_eq!(page.get(b"k").unwrap().state, RecordState::Delete);
+    page.upsert(b"k", RecordState::Phantom).unwrap();
     assert_eq!(read_u16(page.as_bytes(), 36), 0);
     assert_eq!(page.reclaimable_bytes(), 0);
 }
@@ -250,9 +241,8 @@ fn deletion_on_full_page_clears_value_len_for_compaction() {
 fn upsert_capacity_checks_do_not_credit_the_old_allocation() {
     let mut storage = [0; 64];
     let page = Page::init(&mut storage).unwrap();
-    page.try_upsert(b"k", RecordState::Insert(&[7; 23]))
-        .unwrap();
-    page.try_upsert(b"k", RecordState::Insert(b"abc")).unwrap();
+    page.upsert(b"k", RecordState::Insert(&[7; 23])).unwrap();
+    page.upsert(b"k", RecordState::Insert(b"abc")).unwrap();
     assert_eq!(page.free_bytes(), 0);
     assert_eq!(page.reclaimable_bytes(), 20);
     for (key, value, error) in [
@@ -263,7 +253,7 @@ fn upsert_capacity_checks_do_not_credit_the_old_allocation() {
     ] {
         let before = page.as_bytes().to_vec();
         assert_eq!(
-            page.try_upsert(key, RecordState::Insert(&vec![9; value])),
+            page.upsert(key, RecordState::Insert(&vec![9; value])),
             Err(error)
         );
         assert_eq!(page.as_bytes(), before);
@@ -271,47 +261,14 @@ fn upsert_capacity_checks_do_not_credit_the_old_allocation() {
     assert_eq!(page.compact(), 20);
     let before = page.as_bytes().to_vec();
     assert_eq!(
-        page.try_upsert(b"k", RecordState::Insert(&[9; 22])),
+        page.upsert(b"k", RecordState::Insert(&[9; 22])),
         Err(PageError::PageFull)
     );
     assert_eq!(page.as_bytes(), before);
     assert_eq!(
-        page.try_upsert(b"k", RecordState::Insert(&[9; 19])),
+        page.upsert(b"k", RecordState::Insert(&[9; 19])),
         Ok(UpsertOutcome::Replaced)
     );
     assert_eq!(page.free_bytes(), 0);
     assert_eq!(page.reclaimable_bytes(), 4);
-}
-
-#[test]
-fn upsert_indexed_reports_the_index_that_find_index_sees() {
-    let mut bytes = vec![0; 512];
-    let page = Page::init(&mut bytes).unwrap();
-    let mut seed = 7u64;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    for _ in 0..200 {
-        let key = [b'a' + (next() % 20) as u8];
-        let value = vec![b'v'; (next() % 4) as usize];
-        let state = match next() % 3 {
-            0 => RecordState::Delete,
-            _ => RecordState::Insert(&value),
-        };
-        let before = page.len();
-        let Ok((outcome, index)) = page.upsert_indexed(&key, state) else {
-            page.compact();
-            continue;
-        };
-        assert_eq!(page.find_index(&key), Ok(Some(index)));
-        assert_eq!(page.record_at(index).key.to_vec(), key);
-        let grew = page.len() - before;
-        assert_eq!(outcome == UpsertOutcome::Inserted, grew == 1);
-    }
-
-    assert_eq!(page.find_index(b"zz"), Ok(None));
-    assert_eq!(page.find_index(b""), Err(PageError::EmptyKey));
 }

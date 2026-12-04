@@ -15,15 +15,11 @@ fn write_full(page: &mut Page, key: &[u8], state: RecordState<'_>) -> Result<boo
     match state.kind() {
         RecordKind::Insert => {}
         RecordKind::Delete => return page.remove(key),
-        RecordKind::Cache | RecordKind::Phantom => {
-            page.check_key(key)?;
-            return Ok(false);
-        }
+        RecordKind::Cache | RecordKind::Phantom => return Ok(false),
     }
-    match page.try_upsert(key, state) {
-        Err(PageError::PageFull) if page.reclaimable_bytes() > 0 => {
-            page.compact();
-            page.try_upsert(key, state)?;
+    match page.upsert(key, state) {
+        Err(PageError::PageFull) if page.compact() > 0 => {
+            page.upsert(key, state)?;
         }
         result => {
             result?;
@@ -241,11 +237,14 @@ impl Tree {
                 base,
                 mini: Some(mini),
             };
-            if merge.merge_fits()? {
-                merge.merge_in_place()?;
-                self.leaves
-                    .write_through(&mut [(leaf.id(), &mut scratch.page[..n])])?;
-                return Ok(None);
+            match merge.merge_in_place() {
+                Ok(()) => {
+                    self.leaves
+                        .write_through(&mut [(leaf.id(), &mut scratch.page[..n])])?;
+                    return Ok(None);
+                }
+                Err(PageError::PageFull) => {}
+                Err(error) => return Err(error.into()),
             }
             let mut separator = Vec::new();
             let split = self.split_leaf(leaf.id(), scratch, |base, right| {
