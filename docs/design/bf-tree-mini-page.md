@@ -16,10 +16,10 @@ inner nodes  -->  LeafId  -->  logical leaf = base page + (0 or 1) mini-page
 
 Both roles use the [shared page format](bf-tree-pages.md).
 
-| Role | Fences | `backing_leaf` | Record kinds | Capacity |
-| --- | --- | --- | --- | --- |
-| Base page | Required | Unset | `Insert` only | `L` |
-| Mini-page | None | The leaf it overlays | Any | One size class, `64..=M` |
+| Role | Fences | Record kinds | Capacity |
+| --- | --- | --- | --- |
+| Base page | Required | `Insert` only | `L` |
+| Mini-page | None | Any | One size class, `64..=M` |
 
 | Kind | Dirty | Key exists |
 | --- | --- | --- |
@@ -107,69 +107,59 @@ succeeds.
 
 ## Reference bits
 
-Readers hold a leaf's shared lock (plan 0012). Safe Rust cannot set a
-bit inside bytes that other readers are reading, so reference bits live
-beside the mini-page in `RefBits`: one `AtomicU64` bit per slot index, 512 in
-all (a page holds at most 508 slots). `mark` loads first and writes only if
-the bit is clear. `Relaxed` ordering suffices: the leaf lock orders a
-reader's marks before a later writer's reads, and concurrent marks commute.
-`apply` shifts the bits when it inserts a slot, so bit `i` stays with slot
-`i`; compaction moves payloads only; a copy starts with clear bits.
+Each slot's clock reference bit lives directly in bit 15 of the 8-byte `Slot`
+(`Page([AtomicU8])`; see [shared pages](bf-tree-pages.md#safety-and-verification)).
+`Page::get_marking` loads slot byte 5 with `Relaxed` ordering and runs
+`fetch_or(0x80)` only if clear, so repeated hits avoid dirtying the cache line
+and concurrent readers under the leaf's shared lock commute safely. Inserting
+or compacting slots moves each bit automatically with its slot; copying into a
+fresh mini-page starts with clear bits.
 
 ## Leaf views
 
 - `LeafRef { base, mini }::range` merges both in key order; the mini-page
   wins an equal key, and `Delete` or `Phantom` hide their keys.
 - `LeafMut { base, mini }` merges the mini-page's dirty records into the
-  base page with `Page::merge_batch_*`: in place when they fit, otherwise
-  with one split into a right page. Merging is two-phase (`merge_fits`,
-  then in place or split), so the caller allocates a right leaf only when a
-  split is certain. The merge borrows the mini-page and never frees it.
+  base page: `merge_in_place` rewrites in place or returns `PageFull`
+  unchanged, and the caller then allocates a right leaf and calls
+  `merge_split`. The merge borrows the mini-page and never frees it.
 
 ## In the tree
 
-[Plan 0013](../plans/0013-bf-tree-mini-tree.md) puts mini-pages into the
-shared [tree](bf-tree-structure.md). Each leaf's mapping-table entry holds
-the leaf's mini-page, if any, under the leaf's reader-writer lock
+Each leaf's mapping-table entry holds its optional cached block (mini-page or
+full page) under the leaf's reader-writer lock
 ([concurrency](bf-tree-concurrency.md)).
 
 ### Entry and residency
 
 ```rust
+enum CachedBlock {
+    None,
+    Mini(Block),
+    Full { block: Block, dirty: bool },
+}
+
 pub(super) struct LeafEntry {
     freed: bool,
-    /// A circular-buffer block holding this leaf's mini-page, or, without
-    /// `refs`, its full page (plan 0015).
-    block: Option<Block>,
-    /// Reference bits for the mini-page's slots; `Some` exactly when the
-    /// block is a mini-page.
-    refs: Option<Box<RefBits>>,
+    cached: CachedBlock,
     /// Changes (wrapping) on every block change. A read's hint applies
-    /// only if it is unchanged (plan 0014).
+    /// only if it is unchanged.
     version: u32,
-    /// A full page is newer than the store (plan 0015).
-    dirty: bool,
 }
 
 pub(super) enum Residency<'e> {
     Base,
-    Mini { page: &'e MiniPage, refs: &'e RefBits },
+    Mini(MiniPage<'e>),
     Full(&'e Page),
 }
 ```
 
-- `block` and `refs` are two `Option` fields, not one enum. Each has a
-  niche, so the entry needs no discriminant, and a test keeps
-  `RwLock<LeafEntry>` within 64 bytes. A `Full` leaf holds a block without
-  reference bits; the [caching design](bf-tree-caching.md#residency)
-  describes it.
-- `residency()` gives a view of the entry under S or X. `Mini` views the
-  block bytes in place as a `MiniPage`.
-- `LeafWrite::take_mini` moves the two handles out of the entry into a
-  `Mini`, and `put_mini` moves them back. No block bytes are copied.
-  `take_mini` also bumps `version`. Growth, merges, and relocation all go
-  through it; full-page changes go through `take_full` and `set_full`,
-  which bump it too. A bump without a change only makes a read's hint skip.
+- `CachedBlock` packs into `LeafEntry` with no extra heap allocation (`RefBits`
+  lives inside slot bit 15), keeping `RwLock<LeafEntry>` within 64 bytes and
+  making invalid residency combinations unrepresentable.
+- `residency()` views the block in place via `Block::as_atomic_bytes()`.
+- `LeafWrite::take_mini` and `put_mini` move the `Block` directly without
+  copying bytes, bumping `version` on every block change.
 
 ### Allocation sites
 
@@ -249,8 +239,8 @@ flowchart TD
 
 ### Reads and scans
 
-`get_with` consults the mini-page first with `lookup_marking`, which marks
-the slot's reference bit through `&RefBits` under S. `Found` and `Absent`
+`get_with` consults the mini-page first with `lookup_marking`, which sets
+slot bit 15 (`ref_bit`) atomically via `Page::get_marking` under S. `Found` and `Absent`
 answer without the store. Only `Miss` loads the base page, and such a read
 may leave a `Cache` or `Phantom` record behind
 ([caching policy](bf-tree-caching.md#record-and-negative-caching)). Both

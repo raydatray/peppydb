@@ -264,11 +264,13 @@ disagree.
   specific need.
 - **Third-party crates are exempt.** The prelude builds them with
   `--cap-lints=allow`, so the toolchain's lint levels never reach them.
-- **Current allowlist:** `lib/bf-tree-circular-buffer`, whose slab hands
-  out disjoint byte ranges of one allocation
-  ([plan 0010](../plans/0010-bf-tree-circular-buffer.md),
-  [plan 0038](../plans/0038-bf-tree-circular-buffer-v2.md)). Within it,
-  `slab.rs`, `block.rs`, and `state.rs` lower the lint.
+- **Current allowlist:**
+  - `lib/bf-tree-circular-buffer`: single-allocation slab handing out disjoint
+    payload ranges, 8-byte in-slab headers, and intrusive dead-payload free
+    lists (`slab.rs`, `block.rs`, `state.rs`).
+  - `lib/bf-tree-page`: `#[repr(transparent)] struct Page([AtomicU8])` for
+    sound concurrent reader updates to slot bit 15 (`ref_bit`) while borrowing
+    disjoint immutable header and payload slices (`layout.rs` only).
 
 ## Miri
 

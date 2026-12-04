@@ -1,6 +1,6 @@
 # 0039: Simplify `bf-tree-page` layout, API, in-slot `ref_bit`, and module structure
 
-**Status:** Agreed
+**Status:** Complete
 
 **Design references:** [Shared BF-Tree pages](../design/bf-tree-pages.md),
 [Mini-pages](../design/bf-tree-mini-page.md),
@@ -364,15 +364,17 @@ Tests (12 files / 4,109 LOC -> 5 files / ~1,500 LOC):
     `merge_in_place`, split on `PageFull`).
 - **Verification:** `tools/buck2 test //lib/bf-tree-page/... //lib/bf-tree-mini-page/... //lib/bf-tree/...` + Miri.
 
-### `[8/11][bf-tree-page-v2][alloc] accept KeyRef directly in upsert and check_batch`
+### `[8/11][bf-tree-page-v2][alloc] avoid KeyRef allocations in check_batch, rebuilds, and copy_into`
 
 - **Purpose:** Eliminate per-record `Vec<u8>` allocations in `check_batch`,
-  `build_output`, and `MiniPage::copy_into`.
+  `build_output`, and `MiniPage::copy_into` while keeping public writes on `&[u8]`.
 - **Core changes:**
-  - `Page::upsert` / `Page::upsert_if` accept `impl Into<KeyRef<'_>>`.
+  - Keep public `Page::upsert` / `Page::upsert_if` on `key: &[u8]` and add
+    crate-internal `O(1)` `Page::push_record(RecordRef<'_>)` for `build_output`
+    (making merge/split rebuilds `O(n)` instead of `O(n log n)`).
   - Zero-alloc `check_batch` comparing `KeyRef` directly without `key.clone()`.
-  - Update `build_output` and `MiniPage::copy_into` to pass `record.key`
-    directly.
+  - Pass `record.key.suffix()` directly in `MiniPage::copy_into` (mini-pages
+    are unfenced).
 - **Verification:** `tools/buck2 test //lib/bf-tree-page/... //lib/bf-tree-mini-page/... //lib/bf-tree/...` + Miri.
 
 ### `[9/11][bf-tree-page-v2][layout] consolidate src modules from 11 files to 5`
@@ -408,27 +410,68 @@ None.
 
 ## Verification strategy
 
-| Check | Command or procedure | Expected result |
-| --- | --- | --- |
-| Formatting | `tools/fmt.sh` | Clean |
-| Lints & unsafe allowlist | `tools/clippy.sh` | Clean; only `bf-tree-circular-buffer` and `bf-tree-page` allow `unsafe_code` |
-| Buck2 tests | `tools/buck2 test //bin/... //lib/... //proto/...` | All pass |
-| Miri (unsafe & threading) | `tools/buck2 test @build/mode/miri '//lib/bf-tree-circular-buffer:bf-tree-circular-buffer-unittest[miri]' '//lib/bf-tree-page:bf-tree-page-unittest[miri]'` | All pass, including multi-threaded `get_marking` |
-| Build & generated files | `tools/autocargo --check && tools/gobuckify-remote --check && tools/gen-proto --check` | Clean |
-| Cargo & Go checks | `cargo test --workspace --locked && go vet ./... && go test ./...` | All pass |
+| Check | Command or procedure | Expected result | Outcome |
+| --- | --- | --- | --- |
+| Formatting | `tools/fmt.sh` | Clean | Pass |
+| Lints & unsafe allowlist | `tools/clippy.sh` | Clean; only `bf-tree-circular-buffer` and `bf-tree-page` allow `unsafe_code` | Pass (`clippy: 43 targets clean`) |
+| Buck2 tests | `tools/buck2 test //bin/... //lib/... //proto/...` | All pass | Pass (48 targets including both TLC specs; `bf-tree-page` 29/29 + 2 doctests, `bf-tree-mini-page` 20/20, `bf-tree` 181/181; `server-unittest` and `lincheck-test` hit election timeouts under 48-target CPU load and both passed on re-run) |
+| Miri (unsafe & threading) | `tools/buck2 test @build/mode/miri '//lib/bf-tree-circular-buffer:bf-tree-circular-buffer-unittest[miri]' '//lib/bf-tree-page:bf-tree-page-unittest[miri]'` | All pass, including multi-threaded `get_marking` | Pass (`bf-tree-circular-buffer` 11/11; `bf-tree-page` 28/28 including `concurrent_get_marking_is_data_race_free`) |
+| Build & generated files | `tools/autocargo --check && tools/gobuckify-remote --check && tools/gen-proto --check` | Clean | Pass (`autocargo` 20 files, `gobuckify-remote` 14 modules / 133 packages, `gen-proto`) |
+| Cargo & Go checks | `cargo test --workspace --locked && go vet ./... && go test ./...` | All pass | Pass |
 
 ## Progress
 
 - [x] Agree on the design and commit stack with the user.
-- [ ] `[1/11][bf-tree-page-v2][plan] draft page v2 simplification plan`
-- [ ] `[2/11][bf-tree-page-v2][header] replace backing_leaf with reserved field and zero Delete value_len`
-- [ ] `[3/11][bf-tree-page-v2][mini-view] wrap Page in MiniPage<'a>/MiniPageMut<'a> and CachedBlock`
-- [ ] `[4/11][bf-tree-page-v2][atomic] back Page with [AtomicU8] and add Block::as_atomic_bytes`
-- [ ] `[5/11][bf-tree-page-v2][ref-bit] store clock ref_bit in Slot bit 15 via atomic byte loads`
-- [ ] `[6/11][bf-tree-page-v2][drop-refs] drop RefBits and Mini using Page::get_marking and iter_marked`
-- [ ] `[7/11][bf-tree-page-v2][api] simplify Page read, write, merge, seal, and compact surface`
-- [ ] `[8/11][bf-tree-page-v2][alloc] accept KeyRef directly in upsert and check_batch`
-- [ ] `[9/11][bf-tree-page-v2][layout] consolidate src modules from 11 files to 5`
-- [ ] `[10/11][bf-tree-page-v2][tests] consolidate and trim redundant unit tests`
-- [ ] `[11/11][bf-tree-page-v2][docs] streamline page design docs and finalize plan`
-- [ ] Complete stack-wide verification and design-document updates.
+- [x] `[1/11][bf-tree-page-v2][plan] draft page v2 simplification plan`
+- [x] `[2/11][bf-tree-page-v2][header] replace backing_leaf with reserved field and zero Delete value_len`
+- [x] `[3/11][bf-tree-page-v2][mini-view] wrap Page in MiniPage<'a>/MiniPageMut<'a> and CachedBlock`
+- [x] `[4/11][bf-tree-page-v2][atomic] back Page with [AtomicU8] and add Block::as_atomic_bytes`
+- [x] `[5/11][bf-tree-page-v2][ref-bit] store clock ref_bit in Slot bit 15 via atomic byte loads`
+- [x] `[6/11][bf-tree-page-v2][drop-refs] drop RefBits and Mini using Page::get_marking and iter_marked`
+- [x] `[7/11][bf-tree-page-v2][api] simplify Page read, write, merge, seal, and compact surface`
+- [x] `[8/11][bf-tree-page-v2][alloc] avoid KeyRef allocations in check_batch, rebuilds, and copy_into`
+- [x] `[9/11][bf-tree-page-v2][layout] consolidate src modules from 11 files to 5`
+- [x] `[10/11][bf-tree-page-v2][tests] consolidate and trim redundant unit tests`
+- [x] `[11/11][bf-tree-page-v2][docs] streamline page design docs and finalize plan`
+- [x] Complete stack-wide verification and design-document updates.
+
+## Discoveries and plan changes
+
+- **Split atomic `ref_bit` work into 4 diffs (`[3/11]`–`[6/11]`):** Separating
+  `MiniPage<'a>`/`CachedBlock` prep (`[3/11]`), the `Page([AtomicU8])`
+  representation + Miri CI check (`[4/11]`), `Slot` bit 15 `ref_bit` inside
+  `bf-tree-page` (`[5/11]`), and `RefBits`/`Mini` deletion (`[6/11]`) kept each
+  substantive change isolated and reviewable.
+- **Public write boundary stays `&[u8]` (`KeyRef` is read-side / internal only):**
+  Public `Page::init_with_fences`, `upsert`, `upsert_if`, and `remove` all take
+  `&[u8]`. Internal `init_fenced` and `O(1)` `push_record` handle zero-alloc
+  `KeyRef` rebuilds inside `merge.rs` (also removing fence `Vec<u8>` allocations
+  and `KeyRef::strip_prefix`, and cutting redundant `.nth()`/`.skip()` passes in
+  `split_images` by having `choose_split` return `(index, KeyRef)`).
+- **Tighter API & codegen refinements from audit:**
+  - Removed test-only `Page::copy_to_vec`, `write_seq`, `compare_suffix`,
+    `as_mut_bytes`, and `slots` from production modules; moved `as_bytes` to
+    `tests/mod.rs`.
+  - Generalized `Merge`'s `Iterator`/`FusedIterator` over `'b: 'a` and deleted
+    `RecordRef::shorten`.
+  - Added named `IterMarked<'p>` alongside `Iter<'p>`.
+  - Switched `Page::search` to stdlib branchless `binary_search_by` over
+    `slice::as_chunks::<8>()` (zero in-loop bounds checks).
+  - Replaced `padded_word` (which emitted 2 `memcpy` calls at `-O3`) with an
+    inline 6-instruction byte loop in `cmp_short`.
+  - Deduplicated header checks in `validate.rs` (`check_header_common`),
+    switched to `is_sorted_by` and `windows(2)`, and moved `checksum` into
+    `validate.rs`.
+- **`bf-tree-mini-page` dropped `zerocopy` and `Mini` completely:** Backing
+  `MiniPage<'a>(&'a Page)` / `MiniPageMut<'a>(&'a mut Page)` over
+  `Block::as_atomic_bytes()` / `block.as_mut()` kept `bf-tree-mini-page` 100%
+  safe with zero `unsafe`, removed `zerocopy` from its `BUCK` deps, and let
+  `bf-tree-mini-page::buffer` operate directly on `&mut Option<Block>`.
+- **`Page::seal(leaf: LeafId, write_seq: u64)`:** Taking a non-optional
+  `LeafId` made sealing an unstamped page unrepresentable; `bf-tree` added
+  `//third-party/rust:crc32c` to `test_deps` so raw corruption tests in
+  `damage.rs` and `torn.rs` can re-CRC tampered raw buffers directly.
+- **Line-count reduction:** `lib/bf-tree-page` shrank from 23 files (6,059
+  LOC) to 10 files (4,056 LOC: 5 source files, 5 test files), and
+  `docs/design/bf-tree-pages.md` shrank from 610 lines to ~145 lines with an
+  embedded-scene Excalidraw layout diagram.
