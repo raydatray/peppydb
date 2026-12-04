@@ -54,7 +54,6 @@ fn errors_implement_std_error_with_messages() {
             PageError::RecordTooLarge,
             "record does not fit in an empty page",
         ),
-        (PageError::DuplicateKey, "key already exists in the page"),
         (
             PageError::PageFull,
             "page has insufficient free space for the record",
@@ -67,7 +66,7 @@ fn errors_implement_std_error_with_messages() {
 }
 
 #[test]
-fn the_leaf_stamp_round_trips_and_rejects_ids_beyond_32_bits() {
+fn seal_stamps_leaf_write_seq_and_detects_any_flipped_byte() {
     use bf_tree_node_id::LeafId;
 
     let mut bytes = vec![0; 256];
@@ -75,25 +74,19 @@ fn the_leaf_stamp_round_trips_and_rejects_ids_beyond_32_bits() {
     assert_eq!(page.leaf(), None);
     for raw in [0, 1, 4096, u64::from(u32::MAX) - 1] {
         let leaf = LeafId::new(raw).unwrap();
-        page.set_leaf(Some(leaf)).unwrap();
+        page.seal(leaf, 41).unwrap();
         assert_eq!(page.leaf(), Some(leaf));
+        assert_eq!(page.write_seq(), 41);
     }
     let stamped = page.leaf();
     for raw in [u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX - 1] {
         assert_eq!(
-            page.set_leaf(Some(LeafId::new(raw).unwrap())),
+            page.seal(LeafId::new(raw).unwrap(), 99),
             Err(PageError::LeafIdTooLarge)
         );
         assert_eq!(page.leaf(), stamped, "a rejected stamp changes nothing");
+        assert_eq!(page.write_seq(), 41);
     }
-    page.set_leaf(None).unwrap();
-    assert_eq!(page.leaf(), None);
-    assert_eq!(&page.as_bytes()[24..28], &[0xff; 4]);
-}
-
-#[test]
-fn a_sealed_checksum_detects_any_flipped_byte() {
-    use bf_tree_node_id::LeafId;
 
     let unbounded = Fences {
         lower: Fence::Key(&b"a"[..]),
@@ -101,18 +94,22 @@ fn a_sealed_checksum_detects_any_flipped_byte() {
     };
     let mut bytes = vec![0; 256];
     let page = Page::init_with_fences(&mut bytes, unbounded).unwrap();
-    page.try_insert(b"b", b"value").unwrap();
-    page.set_leaf(Some(LeafId::new(7).unwrap())).unwrap();
-    assert!(!page.verify_checksum(), "a fresh page is not sealed");
-    page.seal();
-    assert!(page.verify_checksum());
-    assert_eq!(page.stored_checksum(), page.checksum());
-    assert_eq!(
-        &page.as_bytes()[28..32],
-        &page.checksum().to_le_bytes(),
-        "the crc field is bytes 28..32"
+    page.upsert(b"b", RecordState::Insert(b"value")).unwrap();
+    assert!(
+        !crate::verify_stored_checksum(&page.as_bytes()),
+        "a fresh page is not sealed"
     );
+    page.seal(LeafId::new(7).unwrap(), 41).unwrap();
     assert!(crate::verify_stored_checksum(&bytes));
+    assert_eq!(
+        crate::raw_header_stamps(&bytes),
+        Some((41, Some(LeafId::new(7).unwrap())))
+    );
+    assert_eq!(
+        crate::raw_header_stamps(&[0; 32]),
+        Some((0, Some(LeafId::new(0).unwrap())))
+    );
+    assert_eq!(crate::raw_header_stamps(&[0; 31]), None);
 
     // Header, slot directory, free gap, and payload bytes are all covered.
     for index in 0..bytes.len() {
@@ -128,7 +125,7 @@ fn a_sealed_checksum_detects_any_flipped_byte() {
 }
 
 #[test]
-fn split_outputs_inherit_the_leaf_stamp_and_clear_checksum() {
+fn split_outputs_inherit_leaf_and_write_seq_and_clear_checksum() {
     use bf_tree_node_id::LeafId;
 
     let unbounded = Fences {
@@ -139,57 +136,24 @@ fn split_outputs_inherit_the_leaf_stamp_and_clear_checksum() {
     let mut right = vec![0; 128];
     let page = Page::init_with_fences(&mut left, unbounded).unwrap();
     for key in [&b"a"[..], b"b", b"c"] {
-        page.try_insert(key, b"0123456789").unwrap();
+        page.upsert(key, RecordState::Insert(b"0123456789"))
+            .unwrap();
     }
     let leaf = LeafId::new(3).unwrap();
-    page.set_leaf(Some(leaf)).unwrap();
-    page.seal();
+    page.seal(leaf, 41).unwrap();
+    page.upsert(b"a", RecordState::Insert(b"")).unwrap();
+    page.compact();
+    assert_eq!(page.write_seq(), 41, "compaction keeps write_seq");
+    assert_eq!(&page.as_bytes()[16..24], &41u64.to_le_bytes());
+
     let split = page
         .merge_batch_split(&mut right, [live(b"d", b"0123456789")].into_iter())
         .unwrap();
     assert_eq!(split.right.leaf(), Some(leaf));
-    assert_eq!(split.right.stored_checksum(), 0, "rebuilds clear crc");
-    assert_eq!(page.stored_checksum(), 0, "rebuilds clear crc");
-    assert!(!split.right.verify_checksum(), "only the tree seals");
-    assert!(!page.verify_checksum());
-}
-
-#[test]
-fn the_write_sequence_round_trips_and_survives_rebuilds() {
-    use bf_tree_node_id::LeafId;
-
-    let unbounded = Fences {
-        lower: Fence::Unbounded,
-        upper: Fence::Unbounded,
-    };
-    let mut left = vec![0; 128];
-    let page = Page::init_with_fences(&mut left, unbounded).unwrap();
-    assert_eq!(page.write_seq(), 0);
-    page.set_write_seq(41);
-    page.set_leaf(Some(LeafId::new(6).unwrap())).unwrap();
-    for key in [&b"a"[..], b"b", b"c"] {
-        page.try_insert(key, b"0123456789").unwrap();
-    }
-    page.try_upsert(b"a", RecordState::Insert(b"")).unwrap();
-    page.compact();
-    assert_eq!(page.write_seq(), 41, "compaction keeps it");
-    assert_eq!(&page.as_bytes()[16..24], &41u64.to_le_bytes());
-
-    let mut right = vec![0; 128];
-    let split = page
-        .merge_batch_split(&mut right, [live(b"d", b"0123456789")].into_iter())
-        .unwrap();
-    assert_eq!(split.right.write_seq(), 41, "split halves share it");
+    assert_eq!(split.right.write_seq(), 41);
     assert_eq!(page.write_seq(), 41);
-
-    page.seal();
-    assert_eq!(
-        crate::raw_header_stamps(&page.as_bytes()),
-        Some((41, Some(LeafId::new(6).unwrap())))
-    );
-    assert_eq!(
-        crate::raw_header_stamps(&[0; 32]),
-        Some((0, Some(LeafId::new(0).unwrap())))
-    );
-    assert_eq!(crate::raw_header_stamps(&[0; 31]), None);
+    assert_eq!(&split.right.as_bytes()[28..32], &[0; 4]);
+    assert_eq!(&page.as_bytes()[28..32], &[0; 4]);
+    assert!(!crate::verify_stored_checksum(&split.right.as_bytes()));
+    assert!(!crate::verify_stored_checksum(&page.as_bytes()));
 }

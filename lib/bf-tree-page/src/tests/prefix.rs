@@ -103,7 +103,7 @@ fn worked_example_reads_logical_keys_at_every_stored_prefix_length() {
         assert!(shares_low_fence(upper.prefix()));
 
         for &(key, state) in &records {
-            let record = page.get(key).unwrap().unwrap();
+            let record = page.get(key).unwrap();
             assert_eq!(
                 record,
                 RecordRef {
@@ -126,7 +126,7 @@ fn worked_example_reads_logical_keys_at_every_stored_prefix_length() {
             b"acct/199\xff",
             b"acct/2",
         ] {
-            assert_eq!(page.get(key), Ok(None), "{key:?}");
+            assert_eq!(page.get(key), None, "{key:?}");
         }
         for key in [
             b"acct/".as_slice(),
@@ -137,7 +137,12 @@ fn worked_example_reads_logical_keys_at_every_stored_prefix_length() {
             b"acct/200\0",
             b"b",
         ] {
-            assert_eq!(page.get(key), Err(PageError::KeyOutOfRange), "{key:?}");
+            assert_eq!(page.get(key), None, "{key:?}");
+            assert_eq!(
+                page.check_key(key),
+                Err(PageError::KeyOutOfRange),
+                "{key:?}"
+            );
         }
         let keys: Vec<_> = page.iter().map(|record| record.key.to_vec()).collect();
         assert_eq!(keys, [b"acct/123", b"acct/150"]);
@@ -214,16 +219,10 @@ fn prefix_classified_search_matches_full_key_ordering() {
         for query in &queries {
             let position = keys.binary_search(&query.as_slice());
             assert_eq!(page.search(query), position, "{query:?}");
-            let routed = if query.is_empty() {
-                Err(PageError::EmptyKey)
-            } else if query.as_slice() < lower || query.as_slice() >= upper {
-                Err(PageError::KeyOutOfRange)
-            } else {
-                Ok(expected
-                    .iter()
-                    .copied()
-                    .find(|record| record.key.cmp_bytes(query).is_eq()))
-            };
+            let routed = expected
+                .iter()
+                .copied()
+                .find(|record| record.key.cmp_bytes(query).is_eq());
             assert_eq!(page.get(query), routed, "{query:?}");
             for end in &queries {
                 if query > end {
@@ -301,7 +300,7 @@ fn insertions_store_suffixes_matching_the_independent_encoding() {
         let mut storage = [0; 128];
         let page = compressed_fixture(&mut storage, b"acct/100", b"acct/200", prefix_len, &[]);
         for &(key, state) in &records {
-            page.try_insert_record(key, state).unwrap();
+            page.upsert(key, state).unwrap();
         }
         assert_eq!(page.as_bytes(), expected);
         assert_eq!(page.free_bytes(), 30 + 3 * prefix_len);
@@ -319,35 +318,39 @@ fn record_size_counts_physical_suffixes_and_compressed_fences() {
     let fits = [0xa5; 69 - 8 - 3];
     assert_unchanged(
         page,
-        |page| page.try_insert(b"acct/150", &[0; 59]),
+        |page| page.upsert(b"acct/150", RecordState::Insert(&[0; 59])),
         Err(PageError::RecordTooLarge),
     );
     assert_unchanged(
         page,
-        |page| page.try_insert(b"acct/1500", &fits),
+        |page| page.upsert(b"acct/1500", RecordState::Insert(&fits)),
         Err(PageError::RecordTooLarge),
     );
     // Without compression, this 8-byte key and 58-byte value would need 74 bytes.
-    page.try_insert(b"acct/150", &fits).unwrap();
+    page.upsert(b"acct/150", RecordState::Insert(&fits))
+        .unwrap();
     assert_eq!(page.free_bytes(), 0);
-    assert_eq!(page.get(b"acct/150"), Ok(Some(live(b"acct/150", &fits))));
+    assert_eq!(page.get(b"acct/150"), Some(live(b"acct/150", &fits)));
     for (key, error) in [
         (b"".as_slice(), PageError::EmptyKey),
         (b"acct/", PageError::KeyOutOfRange),
         (b"acct/200", PageError::KeyOutOfRange),
-        (b"acct/150", PageError::DuplicateKey),
         (b"acct/151", PageError::PageFull),
     ] {
-        assert_unchanged(page, |page| page.try_insert(key, b""), Err(error));
+        assert_unchanged(
+            page,
+            |page| page.upsert(key, RecordState::Insert(b"")),
+            Err(error),
+        );
     }
     assert_unchanged(
         page,
-        |page| page.try_upsert(b"acct/150", RecordState::Insert(&[1; 59])),
+        |page| page.upsert(b"acct/150", RecordState::Insert(&[1; 59])),
         Err(PageError::RecordTooLarge),
     );
     assert_unchanged(
         page,
-        |page| page.try_upsert(b"acct/151", RecordState::Phantom),
+        |page| page.upsert(b"acct/151", RecordState::Phantom),
         Err(PageError::PageFull),
     );
 }
@@ -374,23 +377,17 @@ fn upsert_transitions_on_compressed_pages_preserve_holes() {
                     5,
                     &[(b"acct/111", RecordState::Insert(b"other"))],
                 );
-                assert_eq!(
-                    page.try_upsert(b"acct/150", old),
-                    Ok(UpsertOutcome::Inserted)
-                );
+                assert_eq!(page.upsert(b"acct/150", old), Ok(UpsertOutcome::Inserted));
                 let free = page.free_bytes();
                 let old_len = old.value().map_or(0, <[u8]>::len);
                 let new_len = new.value().map_or(0, <[u8]>::len);
-                assert_eq!(
-                    page.try_upsert(b"acct/150", new),
-                    Ok(UpsertOutcome::Replaced)
-                );
+                assert_eq!(page.upsert(b"acct/150", new), Ok(UpsertOutcome::Replaced));
                 let expected = RecordRef {
                     key: KeyRef::from(b"acct/150".as_slice()),
                     state: new,
                 };
-                assert_eq!(page.get(b"acct/150"), Ok(Some(expected)));
-                assert_eq!(page.get(b"acct/111"), Ok(Some(live(b"acct/111", b"other"))));
+                assert_eq!(page.get(b"acct/150"), Some(expected));
+                assert_eq!(page.get(b"acct/111"), Some(live(b"acct/111", b"other")));
                 // Growth allocates the 3-byte suffix and the value.
                 let grown = new_len > old_len;
                 assert_eq!(
@@ -407,7 +404,7 @@ fn upsert_transitions_on_compressed_pages_preserve_holes() {
                 assert_eq!(page.compact(), holes);
                 assert_eq!(page.as_bytes()[..4], header[..4]);
                 assert_eq!(page.as_bytes()[6..32], header[6..32]);
-                assert_eq!(page.get(b"acct/150"), Ok(Some(expected)));
+                assert_eq!(page.get(b"acct/150"), Some(expected));
                 assert_eq!(page.prefix(), b"acct/");
             }
         }
@@ -425,7 +422,7 @@ fn record_equal_to_the_prefix_uses_a_zero_byte_payload() {
         RecordState::Delete,
         RecordState::Phantom,
     ] {
-        page.try_insert_record(b"abc", state).unwrap();
+        page.upsert(b"abc", state).unwrap();
         assert_eq!(page.free_bytes(), 4);
         let slot = &page.as_bytes()[48..56];
         let offset = usize::from(read_u16(slot, 0));
@@ -433,7 +430,7 @@ fn record_equal_to_the_prefix_uses_a_zero_byte_payload() {
         assert_eq!(read_u16(slot, 2) & 0x3fff, 3);
         assert_eq!(read_u16(slot, 4), 0);
         assert_eq!(&slot[6..8], &[0, 0]);
-        let record = page.get(b"abc").unwrap().unwrap();
+        let record = page.get(b"abc").unwrap();
         assert_eq!(record.key.to_vec(), b"abc");
         assert!(record.key.suffix().is_empty() && !record.key.is_empty());
         assert_eq!(record.state, state);
@@ -441,10 +438,13 @@ fn record_equal_to_the_prefix_uses_a_zero_byte_payload() {
         assert_eq!(page.compact(), 0);
         for (key, error) in [
             (b"abcd".as_slice(), PageError::KeyOutOfRange),
-            (b"abc", PageError::DuplicateKey),
             (b"abc\0", PageError::PageFull),
         ] {
-            assert_unchanged(page, |page| page.try_insert(key, b""), Err(error));
+            assert_unchanged(
+                page,
+                |page| page.upsert(key, RecordState::Insert(b"")),
+                Err(error),
+            );
         }
         assert_eq!(page.remove(b"abc"), Ok(true));
         assert_eq!((page.free_bytes(), page.reclaimable_bytes()), (12, 0));
@@ -462,9 +462,10 @@ fn removing_every_record_preserves_fences_and_the_stored_prefix() {
     let empty_free = page.free_bytes();
     let keys = [b"key/b".as_slice(), b"key/bb", b"key/c", b"key/y\xff"];
     for (index, &key) in keys.iter().enumerate() {
-        page.try_insert(key, &vec![index as u8; index]).unwrap();
+        page.upsert(key, RecordState::Insert(&vec![index as u8; index]))
+            .unwrap();
     }
-    page.try_upsert(b"key/c", RecordState::Delete).unwrap();
+    page.upsert(b"key/c", RecordState::Delete).unwrap();
     // Deleting `key/c` turned its 2-byte value into a hole immediately.
     let mut holes = 2;
     for (index, &key) in keys.iter().enumerate().rev() {
@@ -485,26 +486,24 @@ fn removing_every_record_preserves_fences_and_the_stored_prefix() {
             upper: Fence::Key(b"key/z"),
         }))
     );
-    page.try_insert(b"key/m", b"again").unwrap();
-    assert_eq!(page.get(b"key/m"), Ok(Some(live(b"key/m", b"again"))));
+    page.upsert(b"key/m", RecordState::Insert(b"again"))
+        .unwrap();
+    assert_eq!(page.get(b"key/m"), Some(live(b"key/m", b"again")));
 }
 
 #[test]
 fn stored_zero_prefix_with_compressible_bounds_mutates_full_keys() {
     let mut storage = [0; 128];
     let page = compressed_fixture(&mut storage, b"acct/100", b"acct/200", 0, &[]);
-    page.try_insert(b"acct/150", b"v").unwrap();
+    page.upsert(b"acct/150", RecordState::Insert(b"v")).unwrap();
     let slot = &page.as_bytes()[48..56];
     let offset = usize::from(read_u16(slot, 0));
     assert_eq!(&slot[6..8], b"ac");
     assert_eq!(&page.as_bytes()[offset..offset + 9], b"acct/150v");
-    page.try_upsert(b"acct/150", RecordState::Insert(b"vv"))
+    page.upsert(b"acct/150", RecordState::Insert(b"vv"))
         .unwrap();
     assert_eq!(page.reclaimable_bytes(), 9);
     assert_eq!(page.compact(), 9);
     assert_eq!(read_u16(page.as_bytes(), 6), 0);
-    assert_eq!(
-        page.get(b"acct/150").unwrap().unwrap().key.suffix(),
-        b"acct/150"
-    );
+    assert_eq!(page.get(b"acct/150").unwrap().key.suffix(), b"acct/150");
 }

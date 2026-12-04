@@ -1,63 +1,45 @@
 use super::layout::{COUNT_MASK, HEADER_BYTES, MAX_KEY_LEN, MAX_VALUE_LEN, SLOT_BYTES, Slot};
-use super::{Page, PageError, RecordState};
+use super::{Page, PageError, RecordKind, RecordState};
 
 impl Page {
-    /// Insert a distinct, nonempty key and its value, which may be empty.
-    ///
-    /// Validation rejects an empty key, an out-of-range key, a record too large
-    /// for an empty page with these fences, a duplicate key, then insufficient
-    /// current space, in that order. Every error leaves all bytes unchanged.
-    pub fn try_insert(&mut self, key: &[u8], value: &[u8]) -> Result<(), PageError> {
-        self.try_insert_record(key, RecordState::Insert(value))
-    }
-
-    /// Insert a distinct key with any record state. Absence states store no value.
-    ///
-    /// Errors match [`Page::try_insert`].
-    pub fn try_insert_record(
-        &mut self,
-        key: &[u8],
-        state: RecordState<'_>,
-    ) -> Result<(), PageError> {
-        let needed = self.record_size(key, state)?;
-        let index = self.search(key).err().ok_or(PageError::DuplicateKey)?;
-
-        self.insert_at(index, key, state, needed)
-    }
-
-    /// Insert or replace using existing storage and the contiguous free gap.
+    /// Insert or replace `key` using existing storage and the contiguous free
+    /// gap.
     ///
     /// Deleting an existing entry clears its value length so compaction can
     /// reclaim the old value bytes. Smaller replacements leave holes; growing
     /// ones allocate a complete new payload. No path compacts implicitly, and
     /// every error preserves the complete page image.
-    pub fn try_upsert(
+    pub fn upsert(
         &mut self,
         key: &[u8],
         state: RecordState<'_>,
     ) -> Result<UpsertOutcome, PageError> {
-        self.upsert_indexed(key, state).map(|(outcome, _)| outcome)
+        self.upsert_if(key, state, |_| true)
     }
 
-    /// [`Page::try_upsert`], plus the record index the key now occupies. On
-    /// `Inserted`, every record at or above that index moved up by one.
-    pub fn upsert_indexed(
+    /// Insert `key` if absent, or replace it when `should_replace(existing_kind)`
+    /// returns `true`. Returns [`UpsertOutcome::Skipped`] without mutating the
+    /// page when an existing entry is kept.
+    pub fn upsert_if(
         &mut self,
         key: &[u8],
         state: RecordState<'_>,
-    ) -> Result<(UpsertOutcome, usize), PageError> {
+        should_replace: impl FnOnce(RecordKind) -> bool,
+    ) -> Result<UpsertOutcome, PageError> {
         let needed = self.record_size(key, state)?;
         let record = match self.search(key) {
             Ok(record) => record,
             Err(record) => {
                 self.insert_at(record, key, state, needed)?;
-
-                return Ok((UpsertOutcome::Inserted, record));
+                return Ok(UpsertOutcome::Inserted);
             }
         };
         let index = record + self.record_start();
 
         let mut slot = self.slot(index);
+        if !should_replace(slot.kind()) {
+            return Ok(UpsertOutcome::Skipped);
+        }
 
         let value = state.value().unwrap_or_default();
         if value.len() <= slot.value_len() {
@@ -90,12 +72,16 @@ impl Page {
         slot.set_kind(state.kind());
         self.slots_mut()[index] = slot;
 
-        Ok((UpsertOutcome::Replaced, record))
+        Ok(UpsertOutcome::Replaced)
     }
 
     /// Bytes for a new slot, stored suffix, and value. After `check_key`, the
     /// key starts with the prefix, so the suffix length cannot underflow.
-    pub fn record_size(&self, key: &[u8], state: RecordState<'_>) -> Result<usize, PageError> {
+    pub(crate) fn record_size(
+        &self,
+        key: &[u8],
+        state: RecordState<'_>,
+    ) -> Result<usize, PageError> {
         self.check_key(key)?;
 
         let value_len = state.value().map_or(0, <[u8]>::len);
@@ -182,9 +168,11 @@ impl Page {
     }
 }
 
-/// Whether a successful upsert created a slot or replaced an existing record.
+/// Whether a successful upsert created a slot, replaced an existing record, or
+/// kept the existing record unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpsertOutcome {
     Inserted,
     Replaced,
+    Skipped,
 }

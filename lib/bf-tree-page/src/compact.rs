@@ -3,7 +3,7 @@ use super::layout::{HEADER_BYTES, SLOT_BYTES};
 
 impl Page {
     /// Unreachable payload bytes, excluding the contiguous free gap.
-    pub fn reclaimable_bytes(&self) -> usize {
+    pub(crate) fn reclaimable_bytes(&self) -> usize {
         let reachable: usize = (0..self.slot_count())
             .filter_map(|index| self.payload_range(index))
             .map(|payload| payload.len())
@@ -17,12 +17,16 @@ impl Page {
     }
 
     /// Pack every stored payload and return the bytes recovered into the gap.
+    /// Returns `0` immediately without copying when no holes exist.
     ///
     /// Preserves all record states, slot reference bits, and header metadata.
     /// Uses one bounded 4096-byte scratch image, without heap allocation. No
     /// pending write is applied and no records are discarded.
     pub fn compact(&mut self) -> usize {
         let recovered = self.reclaimable_bytes();
+        if recovered == 0 {
+            return 0;
+        }
         let capacity = self.capacity();
 
         let mut scratch = [0; 4096];

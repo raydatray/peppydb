@@ -150,9 +150,9 @@ impl<'t> Checker<'t> {
             };
             above && below
         };
-        let consistent = page.iter().all(|record| {
-            in_range(record.key) && page.get(&record.key.to_vec()) == Ok(Some(record))
-        });
+        let consistent = page
+            .iter()
+            .all(|record| in_range(record.key) && page.get(&record.key.to_vec()) == Some(record));
         if !consistent {
             return Err(InvariantError::RecordOutOfRange(id));
         }

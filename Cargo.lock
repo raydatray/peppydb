@@ -190,6 +190,7 @@ dependencies = [
  "bf-tree-page",
  "bf-tree-store",
  "bf-tree-sync",
+ "crc32c",
  "tempfile",
  "thiserror",
  "zerocopy",

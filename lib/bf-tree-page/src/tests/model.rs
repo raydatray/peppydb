@@ -17,11 +17,11 @@ fn assert_model(page: &Page, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
     let expected: Vec<_> = model.iter().map(|(key, value)| live(key, value)).collect();
     assert_eq!(actual, expected);
     for (key, value) in model {
-        assert_eq!(page.get(key), Ok(Some(live(key, value))));
+        assert_eq!(page.get(key), Some(live(key, value)));
     }
-    assert_eq!(page.get(b""), Err(PageError::EmptyKey));
-    assert_eq!(page.get(b"not-present"), Ok(None));
-    assert_eq!(page.get(b"\xff\xff"), Ok(None));
+    assert_eq!(page.get(b""), None);
+    assert_eq!(page.get(b"not-present"), None);
+    assert_eq!(page.get(b"\xff\xff"), None);
 
     // Decode independently of the production structs. State bits must be
     // zero for every record this API can create.
@@ -60,6 +60,9 @@ fn assert_model(page: &Page, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
 }
 
 fn model_insert(page: &mut Page, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8], value: &[u8]) {
+    if model.contains_key(key) {
+        return;
+    }
     let usable = page.as_bytes().len() - 32;
     let required = 8 + key.len() + value.len();
     let used: usize = model
@@ -70,26 +73,19 @@ fn model_insert(page: &mut Page, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, key: &[
         Err(PageError::EmptyKey)
     } else if required > usable {
         Err(PageError::RecordTooLarge)
-    } else if model.contains_key(key) {
-        Err(PageError::DuplicateKey)
     } else if used + required > usable {
         Err(PageError::PageFull)
     } else {
-        Ok(())
+        Ok(UpsertOutcome::Inserted)
     };
     let before = page.as_bytes().to_vec();
-    assert_eq!(page.try_insert(key, value), expected);
+    assert_eq!(page.upsert(key, RecordState::Insert(value)), expected);
     if expected.is_ok() {
         model.insert(key.to_vec(), value.to_vec());
     } else {
         assert_eq!(page.as_bytes(), before);
     }
-    if !key.is_empty() {
-        assert_eq!(
-            page.get(key),
-            Ok(model.get(key).map(|value| live(key, value)))
-        );
-    }
+    assert_eq!(page.get(key), model.get(key).map(|value| live(key, value)));
     assert_model(page, model);
 }
 
@@ -271,7 +267,7 @@ impl MutationModel {
         self.structural_bytes() + records
     }
 
-    fn write(&mut self, page: &mut Page, key: &[u8], state: RecordState<'_>, distinct: bool) {
+    fn write(&mut self, page: &mut Page, key: &[u8], state: RecordState<'_>, skip_existing: bool) {
         let incoming = ModelRecord::new(state);
         let old = self.records.get(key);
         let key_error = self.key_error(key);
@@ -282,7 +278,7 @@ impl MutationModel {
             0
         };
         let allocation = old.map_or(required, |old| {
-            if incoming.stored.len() > old.stored.len() {
+            if !skip_existing && incoming.stored.len() > old.stored.len() {
                 required - 8
             } else {
                 0
@@ -292,8 +288,8 @@ impl MutationModel {
             Err(error)
         } else if required > self.capacity - self.structural_bytes() {
             Err(PageError::RecordTooLarge)
-        } else if distinct && old.is_some() {
-            Err(PageError::DuplicateKey)
+        } else if skip_existing && old.is_some() {
+            Ok(UpsertOutcome::Skipped)
         } else if allocation > self.gap {
             Err(PageError::PageFull)
         } else {
@@ -304,25 +300,27 @@ impl MutationModel {
             })
         };
         let before = page.as_bytes().to_vec();
-        let actual = if distinct {
-            page.try_insert_record(key, state)
-                .map(|()| UpsertOutcome::Inserted)
+        let actual = if skip_existing {
+            page.upsert_if(key, state, |_| false)
         } else {
-            page.try_upsert(key, state)
+            page.upsert(key, state)
         };
         assert_eq!(
             actual,
             expected,
-            "key={key:?}, kind={}, length={}, gap={}, distinct={distinct}",
+            "key={key:?}, kind={}, length={}, gap={}, skip_existing={skip_existing}",
             incoming.kind,
             incoming.stored.len(),
             self.gap
         );
-        if actual.is_ok() {
-            self.records.insert(key.to_vec(), incoming);
-            self.gap -= allocation;
-        } else {
-            assert_eq!(page.as_bytes(), before);
+        match actual {
+            Ok(UpsertOutcome::Inserted | UpsertOutcome::Replaced) => {
+                self.records.insert(key.to_vec(), incoming);
+                self.gap -= allocation;
+            }
+            Ok(UpsertOutcome::Skipped) | Err(_) => {
+                assert_eq!(page.as_bytes(), before);
+            }
         }
     }
 
@@ -365,7 +363,7 @@ impl MutationModel {
         let keys: Vec<_> = page.iter().map(|record| record.key.to_vec()).collect();
         assert!(keys.iter().eq(self.records.keys()));
         for (key, record) in &self.records {
-            assert_eq!(page.get(key), Ok(Some(record.borrow(key))));
+            assert_eq!(page.get(key), Some(record.borrow(key)));
         }
         for key in [
             b"".as_slice(),
@@ -380,10 +378,7 @@ impl MutationModel {
             b"z",
             b"\xff\xff",
         ] {
-            let expected = self.key_error(key).map_or_else(
-                || Ok(self.records.get(key).map(|record| record.borrow(key))),
-                Err,
-            );
+            let expected = self.records.get(key).map(|record| record.borrow(key));
             assert_eq!(page.get(key), expected);
         }
         for (start, end) in [

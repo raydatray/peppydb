@@ -72,9 +72,7 @@ pub fn buffer(
 
         match error {
             // Holes can make room without a copy.
-            PageError::PageFull if mini.page().reclaimable_bytes() > 0 => {
-                mini.compact();
-            }
+            PageError::PageFull if mini.compact() > 0 => {}
             // `RecordTooLarge` means the record does not fit even an empty page
             // of this class; only growth helps.
             PageError::PageFull | PageError::RecordTooLarge => {

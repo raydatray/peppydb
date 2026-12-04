@@ -67,13 +67,13 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
                         let _ = page.remove(&key);
                     }
                     1 => {
-                        let _ = page.try_upsert(&key, RecordState::Delete);
+                        let _ = page.upsert(&key, RecordState::Delete);
                     }
                     2 if rng.below(3) == 0 => {
                         page.compact();
                     }
                     _ => {
-                        if page.try_upsert(&key, RecordState::Insert(&value)).is_ok() {
+                        if page.upsert(&key, RecordState::Insert(&value)).is_ok() {
                             keys.push(key);
                         }
                     }
@@ -106,8 +106,8 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
     }
     let mut unfenced = vec![0; 128];
     let page = Page::init(&mut unfenced).unwrap();
-    page.try_insert(b"b", b"1").unwrap();
-    page.try_insert(b"a", b"").unwrap();
+    page.upsert(b"b", RecordState::Insert(b"1")).unwrap();
+    page.upsert(b"a", RecordState::Insert(b"")).unwrap();
     pages.push(unfenced);
 
     pages
@@ -119,7 +119,7 @@ fn exercise(bytes: &[u8]) {
     let page = Page::validate_bytes(&mut copy).unwrap();
     let records: Vec<_> = page.iter().collect();
     for record in &records {
-        assert_eq!(page.get(&record.key.to_vec()), Ok(Some(*record)));
+        assert_eq!(page.get(&record.key.to_vec()), Some(*record));
     }
     let _ = page.fences();
     let _ = page.reclaimable_bytes();
@@ -128,7 +128,7 @@ fn exercise(bytes: &[u8]) {
     let mut copy = bytes.to_vec();
     let page = Page::from_bytes_mut(&mut copy);
     page.compact();
-    let _ = page.try_upsert(b"q", RecordState::Insert(b"v"));
+    let _ = page.upsert(b"q", RecordState::Insert(b"v"));
     if let Some(record) = records.first() {
         let _ = page.remove(&record.key.to_vec());
     }
@@ -198,8 +198,8 @@ fn fenced_fixture() -> Vec<u8> {
         upper: Fence::Key(b"kz".as_slice()),
     };
     let page = Page::init_with_fences(&mut bytes, fences).unwrap();
-    page.try_insert(b"kb", b"1").unwrap();
-    page.try_insert(b"km", b"22").unwrap();
+    page.upsert(b"kb", RecordState::Insert(b"1")).unwrap();
+    page.upsert(b"km", RecordState::Insert(b"22")).unwrap();
     bytes
 }
 
@@ -319,7 +319,7 @@ fn each_check_rejects_its_targeted_corruption() {
     let mut unfenced = vec![0; 64];
     Page::init(&mut unfenced)
         .unwrap()
-        .try_insert(b"a", b"")
+        .upsert(b"a", RecordState::Insert(b""))
         .unwrap();
     assert!(Page::validate_bytes(&mut unfenced).is_ok());
     let mut image = unfenced.clone();
@@ -334,7 +334,7 @@ fn validate_allows_ref_bit_on_mini_pages_and_rejects_on_fenced_pages() {
     // Bit 15 of `ref_and_value_len` is the high bit of slot byte 5.
     let mut unfenced = vec![0; 128];
     let page = Page::init(&mut unfenced).unwrap();
-    page.try_insert(b"a", b"1").unwrap();
+    page.upsert(b"a", RecordState::Insert(b"1")).unwrap();
     assert!(page.get_marking(b"a").is_some());
     assert!(Page::validate_bytes(&mut unfenced).is_ok());
 
@@ -365,7 +365,7 @@ fn zero_length_payloads_may_share_an_offset() {
         let mut bytes = vec![0; 128];
         let page = Page::init_with_fences(&mut bytes, fences).unwrap();
         for key in order {
-            page.try_insert(key, b"").unwrap();
+            page.upsert(key, RecordState::Insert(b"")).unwrap();
         }
         assert!(
             Page::validate_bytes(&mut bytes).is_ok(),
@@ -382,7 +382,7 @@ fn zero_length_payloads_may_share_an_offset() {
     };
     let page = Page::init_with_fences(&mut left, unbounded).unwrap();
     for key in [&b"a"[..], b"k", b"kb", b"kc"] {
-        page.try_insert(key, b"").unwrap();
+        page.upsert(key, RecordState::Insert(b"")).unwrap();
     }
     let split = page
         .merge_batch_split(&mut right, [live(b"ka", b"")].into_iter())
@@ -448,7 +448,7 @@ fn check_header_rejects_bad_headers_without_panicking() {
     let mut unfenced = vec![0; 128];
     Page::init(&mut unfenced)
         .unwrap()
-        .try_insert(b"a", b"1")
+        .upsert(b"a", RecordState::Insert(b"1"))
         .unwrap();
     assert_eq!(header_error(&unfenced, 128), "page has no fences");
 

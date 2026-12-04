@@ -168,12 +168,14 @@ impl Model {
             mini: mini_view,
         };
         let mut right = None;
-        if leaf_mut.merge_fits().unwrap() {
-            leaf_mut.merge_in_place().unwrap();
-        } else {
-            let mut bytes = vec![0; self.capacity];
-            leaf_mut.merge_split(&mut bytes).unwrap();
-            right = Some(bytes);
+        match leaf_mut.merge_in_place() {
+            Ok(()) => {}
+            Err(bf_tree_page::PageError::PageFull) => {
+                let mut bytes = vec![0; self.capacity];
+                leaf_mut.merge_split(&mut bytes).unwrap();
+                right = Some(bytes);
+            }
+            Err(error) => panic!("unexpected merge error: {error}"),
         }
         if let Some(block) = leaf.mini.take() {
             self.buffer.free(block);
@@ -217,7 +219,6 @@ impl Model {
             Some(Lookup::Miss) | None => leaf
                 .base()
                 .get(key)
-                .unwrap()
                 .map(|record| record.state.value().unwrap().to_vec()),
         };
         assert_eq!(found.as_ref(), self.oracle.get(key), "lookup of {key:?}");

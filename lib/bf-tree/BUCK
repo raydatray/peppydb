@@ -19,6 +19,7 @@ peppy_rust_library(
     test_deps = [
         # SimStore, for the crash tests (plan 0030).
         "//lib/bf-tree-store:bf-tree-store-sim",
+        "//third-party/rust:crc32c",
         "//third-party/rust:tempfile",
     ],
     visibility = ["PUBLIC"],

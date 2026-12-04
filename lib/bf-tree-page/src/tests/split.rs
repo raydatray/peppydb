@@ -134,7 +134,7 @@ fn pending_record_before_inside_or_after_existing_records() {
         let mut storage = [0; 256];
         let page = Page::init_with_fences(&mut storage, fences(None, None)).unwrap();
         for key in [b"b", b"d", b"f", b"h"] {
-            page.try_insert(key, b"value").unwrap();
+            page.upsert(key, RecordState::Insert(b"value")).unwrap();
         }
         let (separator, _) = split_and_check(page, pending, RecordState::Insert(b"value"));
         // Equal sizes split the five records 2 + 3 or 3 + 2; ties favor the
@@ -149,7 +149,7 @@ fn separator_is_right_lower_fence_and_routes_agree() {
     let mut storage = [0; 128];
     let page = Page::init_with_fences(&mut storage, fences(Some(b"a"), Some(b"z"))).unwrap();
     for key in [b"b", b"d", b"f"] {
-        page.try_insert(key, &[0; 12]).unwrap();
+        page.upsert(key, RecordState::Insert(&[0; 12])).unwrap();
     }
     let mut right_storage = [0; 128];
     let split = page
@@ -159,10 +159,10 @@ fn separator_is_right_lower_fence_and_routes_agree() {
     // Every key routes to exactly the side whose fences accept it.
     for key in [&b"a"[..], b"b", b"c", b"d", b"dz", b"e", b"f", b"y"] {
         let right = key >= separator.as_slice();
-        assert_eq!(page.get(key).is_ok(), !right, "{key:?}");
-        assert_eq!(split.right.get(key).is_ok(), right, "{key:?}");
+        assert_eq!(page.check_key(key).is_ok(), !right, "{key:?}");
+        assert_eq!(split.right.check_key(key).is_ok(), right, "{key:?}");
     }
-    assert_eq!(split.right.get(b"z"), Err(PageError::KeyOutOfRange));
+    assert_eq!(split.right.check_key(b"z"), Err(PageError::KeyOutOfRange));
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn prefixes_are_recomputed_for_each_output() {
     let page = Page::init_with_fences(&mut storage, fences(Some(b"k"), Some(b"l"))).unwrap();
     assert_eq!(read_u16(page.as_bytes(), 6), 0);
     for key in [&b"kaaa1"[..], b"kaaa2", b"kbbb1", b"kbbb2"] {
-        page.try_insert(key, b"v").unwrap();
+        page.upsert(key, RecordState::Insert(b"v")).unwrap();
     }
     let (separator, _) = split_and_check(page, b"kaaa3", RecordState::Insert(b"v"));
     assert_eq!(separator, b"kbbb1");
@@ -220,12 +220,10 @@ fn non_insert_records_are_dropped_and_header_metadata_is_inherited() {
         (b"f", RecordState::Insert(b"")),
     ];
     for (key, state) in states {
-        page.try_insert_record(key, state).unwrap();
+        page.upsert(key, state).unwrap();
     }
-    // A retained tombstone value is dropped by the rebuild.
-    page.try_upsert(b"f", RecordState::Insert(b"retained"))
-        .unwrap();
-    page.try_upsert(b"f", RecordState::Delete).unwrap();
+    page.upsert(b"f", RecordState::Insert(b"retained")).unwrap();
+    page.upsert(b"f", RecordState::Delete).unwrap();
     page.as_mut_bytes()[16..32].fill(0x5a);
 
     let (separator, right) = split_and_check(page, b"g", RecordState::Insert(b"new"));
@@ -254,7 +252,7 @@ fn an_existing_key_in_the_batch_replaces_the_record() {
     let mut storage = [0; 128];
     let page = Page::init_with_fences(&mut storage, fences(Some(b"b"), Some(b"y"))).unwrap();
     for key in [b"c", b"e", b"g"] {
-        page.try_insert(key, b"old").unwrap();
+        page.upsert(key, RecordState::Insert(b"old")).unwrap();
     }
     let (_, right) = split_and_check(page, b"e", RecordState::Insert(b"replacement"));
     let mut right = right;
@@ -273,18 +271,18 @@ fn a_delete_in_the_batch_removes_its_key() {
     let mut storage = [0; 128];
     let page = Page::init_with_fences(&mut storage, fences(None, None)).unwrap();
     for key in [b"b", b"d", b"f", b"h"] {
-        page.try_insert(key, b"value").unwrap();
+        page.upsert(key, RecordState::Insert(b"value")).unwrap();
     }
     split_and_check(page, b"d", RecordState::Delete);
-    assert_eq!(page.get(b"d"), Ok(None));
+    assert_eq!(page.get(b"d"), None);
 }
 
 #[test]
 fn errors_follow_precedence_and_preserve_both_buffers() {
     let mut storage = [0; 128];
     let page = Page::init_with_fences(&mut storage, fences(Some(b"b"), Some(b"y"))).unwrap();
-    page.try_insert(b"c", b"1").unwrap();
-    page.try_insert(b"x", b"2").unwrap();
+    page.upsert(b"c", RecordState::Insert(b"1")).unwrap();
+    page.upsert(b"x", RecordState::Insert(b"2")).unwrap();
     let snapshot = page.as_bytes().to_vec();
     let too_large = [7; 128];
     let clean = PageError::InvalidBatch("batch holds a clean record");
@@ -339,7 +337,7 @@ fn errors_follow_precedence_and_preserve_both_buffers() {
     // An unfenced page has no bounds to divide.
     let mut storage = [0; 128];
     let page = Page::init(&mut storage).unwrap();
-    page.try_insert(b"a", b"1").unwrap();
+    page.upsert(b"a", RecordState::Insert(b"1")).unwrap();
     let snapshot = page.as_bytes().to_vec();
     let mut right_storage = [0xa5; 128];
     let result = page.merge_batch_split(&mut right_storage, one(b"b", RecordState::Insert(b"")));
@@ -361,7 +359,7 @@ fn cannot_split_one_record_or_oversized_outputs() {
     // Long keys make the only candidate's right output exceed 64 bytes.
     let mut storage = [0; 64];
     let page = Page::init_with_fences(&mut storage, fences(None, None)).unwrap();
-    page.try_insert(&[b'a'; 8], b"").unwrap();
+    page.upsert(&[b'a'; 8], RecordState::Insert(b"")).unwrap();
     let snapshot = page.as_bytes().to_vec();
     let result = page.merge_batch_split(
         &mut right_storage,
@@ -375,7 +373,7 @@ fn cannot_split_one_record_or_oversized_outputs() {
     // Replacing the only record still leaves one record.
     let mut storage = [0; 64];
     let page = Page::init_with_fences(&mut storage, fences(None, None)).unwrap();
-    page.try_insert(b"a", b"1").unwrap();
+    page.upsert(b"a", RecordState::Insert(b"1")).unwrap();
     let snapshot = page.as_bytes().to_vec();
     let result = page.merge_batch_split(&mut right_storage, one(b"a", RecordState::Insert(b"2")));
     assert_eq!(result.err(), Some(PageError::CannotSplit));
@@ -388,7 +386,7 @@ fn merge_orders_pending_records_and_replaces_equal_keys() {
     let mut storage = [0; 256];
     let page = Page::init_with_fences(&mut storage, fences(Some(b"a"), Some(b"z"))).unwrap();
     for key in [b"b", b"d", b"f"] {
-        page.try_insert(key, b"old").unwrap();
+        page.upsert(key, RecordState::Insert(b"old")).unwrap();
     }
     let pending = [
         live(b"a", b"new"),
@@ -461,8 +459,8 @@ fn random_pages_split_exactly_as_the_calculator_predicts() {
                     let suffix: Vec<u8> = (0..1 + next(8)).map(|_| b'a' + next(3) as u8).collect();
                     let key = [start, suffix.as_slice()].concat();
                     let value = vec![next(256) as u8; next(max_value)];
-                    match page.try_insert(&key, &value) {
-                        Ok(()) | Err(PageError::DuplicateKey) => {}
+                    match page.upsert(&key, RecordState::Insert(&value)) {
+                        Ok(_) => {}
                         Err(PageError::PageFull) => break (key, value),
                         Err(error) => panic!("{error}"),
                     }

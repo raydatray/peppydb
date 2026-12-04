@@ -8,21 +8,15 @@ use super::layout::Slot;
 use super::{KeyRef, Page, PageError, RecordKind, RecordRef, RecordState};
 
 impl Page {
-    /// Borrow a stored record for a nonempty key, or `None` on a page miss.
+    /// Borrow a stored record for `key`, or `None` on a miss (including empty
+    /// or out-of-range keys).
     ///
     /// Tombstones and phantoms return `Some` with their explicit absence state.
     /// Reads leave all bytes unchanged.
-    pub fn get(&self, key: &[u8]) -> Result<Option<RecordRef<'_>>, PageError> {
-        self.check_key(key)?;
-
-        Ok(self.search(key).ok().map(|index| self.record_at(index)))
-    }
-
-    /// [`Page::get`] for a key that a validated route brought to this page,
-    /// so it is nonempty and inside the fences by construction: skips the
-    /// fence check, which debug builds still assert.
-    pub fn get_routed(&self, key: &[u8]) -> Option<RecordRef<'_>> {
-        debug_assert_eq!(self.check_key(key), Ok(()), "a routed key is in range");
+    pub fn get(&self, key: &[u8]) -> Option<RecordRef<'_>> {
+        if key.is_empty() {
+            return None;
+        }
         self.search(key).ok().map(|index| self.record_at(index))
     }
 
@@ -74,16 +68,8 @@ impl Page {
         })
     }
 
-    /// Record index of a stored key (fences excluded), or `None` on a miss.
-    /// Rejects empty and out-of-range keys like [`Page::get`].
-    pub fn find_index(&self, key: &[u8]) -> Result<Option<usize>, PageError> {
-        self.check_key(key)?;
-
-        Ok(self.search(key).ok())
-    }
-
     /// The record at `index` in key order. Panics if `index >= self.len()`.
-    pub fn record_at(&self, index: usize) -> RecordRef<'_> {
+    pub(crate) fn record_at(&self, index: usize) -> RecordRef<'_> {
         assert!(index < self.len(), "record index out of bounds");
         let slot = self.slot(self.record_start() + index);
         let suffix = self.suffix_range(&slot);

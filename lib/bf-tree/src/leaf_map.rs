@@ -552,9 +552,7 @@ impl LeafMap {
                 return Err(TreeError::Page(PageError::Corrupt("buffer is not a page")));
             }
             let page = Page::from_bytes_mut(bytes);
-            page.set_write_seq(seq);
-            page.set_leaf(Some(*id))?;
-            page.seal(); // last: the checksum covers the stamps
+            page.seal(*id, seq)?;
             let page_number = self.store.alloc()?;
             if let Err(error) = self.store.write(page_number, bytes) {
                 // The bytes may have landed anyway, under a sequence that a
