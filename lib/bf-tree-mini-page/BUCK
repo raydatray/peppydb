@@ -7,7 +7,6 @@ peppy_rust_library(
         "//lib/bf-tree-node-id:bf-tree-node-id",
         "//lib/bf-tree-page:bf-tree-page",
         "//third-party/rust:thiserror",
-        "//third-party/rust:zerocopy",
     ],
     visibility = ["//lib/bf-tree:"],
 )

@@ -20,8 +20,8 @@ fn a_new_tree_stores_its_one_leaf_at_once() {
     let tree = Tree::in_memory(config(256, 128, 8, 16)).unwrap();
     assert_eq!(tree.leaf_count(), 1);
     assert_eq!(tree.leaves.store().page_count(), 1);
-    let stored = stored_pages(&tree);
-    let page = Page::validate(&stored[0]).unwrap();
+    let mut stored = stored_pages(&tree);
+    let page = Page::validate_bytes(&mut stored[0]).unwrap();
     assert!(page.is_empty());
     assert_eq!(
         page.fences(),
@@ -210,9 +210,8 @@ impl PageStore for Counting {
     }
     fn write(&self, page_number: PageNumber, buf: &[u8]) -> Result<(), StoreError> {
         // Record the leaf the page belongs to, from its stamp.
-        let leaf = <Page as zerocopy::FromBytes>::ref_from_bytes(buf)
-            .ok()
-            .and_then(Page::leaf)
+        let leaf = bf_tree_page::raw_header_stamps(buf)
+            .and_then(|(_, leaf)| leaf)
             .expect("written pages are stamped");
         self.io.writes.lock().unwrap().push(leaf);
         self.inner.write(page_number, buf)
@@ -517,9 +516,8 @@ fn assert_stamped(tree: &Tree) {
         let mut bytes = vec![0; store.page_size()];
         store.read(page_number, &mut bytes).unwrap();
         assert!(bf_tree_page::verify_stored_checksum(&bytes), "leaf {index}");
-        let page = Page::validate(&bytes).unwrap();
+        let page = Page::validate_bytes(&mut bytes).unwrap();
         assert_eq!(page.leaf(), Some(leaf(index as u64)));
-        assert_eq!(page.backing_leaf(), None, "base pages overlay nothing");
     }
 }
 

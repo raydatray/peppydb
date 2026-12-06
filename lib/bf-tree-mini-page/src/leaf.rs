@@ -9,7 +9,7 @@ use super::MiniPage;
 #[derive(Clone, Copy, Debug)]
 pub struct LeafRef<'a> {
     pub base: &'a Page,
-    pub mini: Option<&'a MiniPage>,
+    pub mini: Option<MiniPage<'a>>,
 }
 
 impl<'a> LeafRef<'a> {
@@ -49,16 +49,10 @@ impl FusedIterator for Scan<'_> {}
 #[derive(Debug)]
 pub struct LeafMut<'a> {
     pub base: &'a mut Page,
-    pub mini: Option<&'a MiniPage>,
+    pub mini: Option<MiniPage<'a>>,
 }
 
 impl<'a> LeafMut<'a> {
-    /// Whether the base page absorbs the mini-page's dirty records without a
-    /// split.
-    pub fn merge_fits(&self) -> Result<bool, PageError> {
-        self.base.merge_batch_fits(dirty(self.mini))
-    }
-
     /// Rewrite the base page with the mini-page's dirty records applied.
     /// `PageFull`, with the base unchanged, if the result does not fit.
     pub fn merge_in_place(&mut self) -> Result<(), PageError> {
@@ -73,6 +67,6 @@ impl<'a> LeafMut<'a> {
 }
 
 /// The dirty records of `mini`, or none.
-fn dirty(mini: Option<&MiniPage>) -> impl Iterator<Item = RecordRef<'_>> + Clone {
+fn dirty(mini: Option<MiniPage<'_>>) -> impl Iterator<Item = RecordRef<'_>> + Clone {
     mini.into_iter().flat_map(MiniPage::dirty)
 }

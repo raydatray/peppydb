@@ -6,22 +6,37 @@
 //! the leaf (splitting it when the merge does not fit) and the write retries.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU8;
 
-use bf_tree_circular_buffer::CircularBuffer;
+use bf_tree_circular_buffer::{Block, CircularBuffer};
 use bf_tree_page::{Fence, Fences, KeyRef, Page, RecordKind, RecordState};
-use zerocopy::FromBytes;
 
 use super::*;
 
 struct Leaf {
     id: LeafId,
-    base: Vec<u8>,
-    mini: Option<Mini>,
+    base: Vec<AtomicU8>,
+    mini: Option<Block>,
 }
 
 impl Leaf {
+    fn from_bytes(id: LeafId, bytes: Vec<u8>) -> Self {
+        Self {
+            id,
+            base: bytes.into_iter().map(AtomicU8::new).collect(),
+            mini: None,
+        }
+    }
+
     fn base(&self) -> &Page {
-        Page::ref_from_bytes(&self.base).unwrap()
+        Page::from_atomic(&self.base)
+    }
+
+    fn base_bytes(&self) -> Vec<u8> {
+        self.base
+            .iter()
+            .map(|byte| byte.load(std::sync::atomic::Ordering::Relaxed))
+            .collect()
     }
 
     fn contains(&self, key: &[u8]) -> bool {
@@ -71,11 +86,7 @@ impl Model {
             max_value,
             classes,
             buffer,
-            leaves: vec![Leaf {
-                id: leaf(0),
-                base,
-                mini: None,
-            }],
+            leaves: vec![Leaf::from_bytes(leaf(0), base)],
             oracle: BTreeMap::new(),
             next_id: 1,
             rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
@@ -89,8 +100,6 @@ impl Model {
         (self.rng % bound as u64) as usize
     }
 
-    /// Short keys over a small alphabet share prefixes; some have the maximum
-    /// length.
     fn key(&mut self) -> Vec<u8> {
         let len = if self.next(10) == 0 {
             self.max_key
@@ -100,7 +109,6 @@ impl Model {
         (0..len).map(|_| b'a' + self.next(6) as u8).collect()
     }
 
-    /// Empty, maximum, and in-between values.
     fn value(&mut self) -> Vec<u8> {
         let len = match self.next(4) {
             0 => self.max_value,
@@ -121,7 +129,7 @@ impl Model {
         loop {
             let index = self.route(key);
             let leaf = &mut self.leaves[index];
-            let before = leaf.base.clone();
+            let before = leaf.base_bytes();
             let outcome = buffer(
                 &mut leaf.mini,
                 &self.buffer,
@@ -131,7 +139,11 @@ impl Model {
                 state,
             )
             .unwrap();
-            assert_eq!(leaf.base, before, "a buffered write never changes the base");
+            assert_eq!(
+                leaf.base_bytes(),
+                before,
+                "a buffered write never changes the base"
+            );
             match outcome {
                 WriteOutcome::Buffered => break,
                 WriteOutcome::SkippedDirty => panic!("writes are dirty"),
@@ -148,40 +160,32 @@ impl Model {
         }
     }
 
-    /// Merge leaf `index`'s mini-page into its base, splitting if needed,
-    /// and free the mini-page's block.
     fn merge(&mut self, index: usize) {
         let leaf = &mut self.leaves[index];
+        let mini_view = leaf.mini.as_ref().map(MiniPage::from_block);
         let mut leaf_mut = LeafMut {
-            base: Page::mut_from_bytes(&mut leaf.base).unwrap(),
-            mini: leaf.mini.as_deref(),
+            base: Page::from_atomic_mut(&mut leaf.base),
+            mini: mini_view,
         };
         let mut right = None;
-        if leaf_mut.merge_fits().unwrap() {
-            leaf_mut.merge_in_place().unwrap();
-        } else {
-            let mut bytes = vec![0; self.capacity];
-            leaf_mut.merge_split(&mut bytes).unwrap();
-            right = Some(bytes);
+        match leaf_mut.merge_in_place() {
+            Ok(()) => {}
+            Err(bf_tree_page::PageError::PageFull) => {
+                let mut bytes = vec![0; self.capacity];
+                leaf_mut.merge_split(&mut bytes).unwrap();
+                right = Some(bytes);
+            }
+            Err(error) => panic!("unexpected merge error: {error}"),
         }
-        if let Some(mini) = leaf.mini.take() {
-            self.buffer.free(mini.block);
+        if let Some(block) = leaf.mini.take() {
+            self.buffer.free(block);
         }
         if let Some(base) = right {
             let id = leaf_id(&mut self.next_id);
-            self.leaves.insert(
-                index + 1,
-                Leaf {
-                    id,
-                    base,
-                    mini: None,
-                },
-            );
+            self.leaves.insert(index + 1, Leaf::from_bytes(id, base));
         }
     }
 
-    /// Buffer a clean record that repeats the oracle. Fills never merge: a
-    /// fill that finds the mini-page full at the largest class is dropped.
     fn cache_fill(&mut self, key: &[u8]) {
         let value = self.oracle.get(key).cloned();
         let state = match &value {
@@ -190,8 +194,7 @@ impl Model {
         };
         let index = self.route(key);
         let leaf = &mut self.leaves[index];
-        let before = leaf.base.clone();
-        // On `NeedsMerge` the fill is dropped; nothing changed.
+        let before = leaf.base_bytes();
         buffer(
             &mut leaf.mini,
             &self.buffer,
@@ -201,18 +204,21 @@ impl Model {
             state,
         )
         .unwrap();
-        assert_eq!(leaf.base, before);
+        assert_eq!(leaf.base_bytes(), before);
     }
 
     fn lookup(&self, key: &[u8]) {
         let leaf = &self.leaves[self.route(key)];
-        let found = match leaf.mini.as_ref().map(|mini| mini.lookup_marking(key)) {
+        let found = match leaf
+            .mini
+            .as_ref()
+            .map(|block| MiniPage::from_block(block).lookup_marking(key))
+        {
             Some(Lookup::Found(value)) => Some(value.to_vec()),
             Some(Lookup::Absent) => None,
             Some(Lookup::Miss) | None => leaf
                 .base()
                 .get(key)
-                .unwrap()
                 .map(|record| record.state.value().unwrap().to_vec()),
         };
         assert_eq!(found.as_ref(), self.oracle.get(key), "lookup of {key:?}");
@@ -225,7 +231,7 @@ impl Model {
             .flat_map(|leaf| {
                 let view = LeafRef {
                     base: leaf.base(),
-                    mini: leaf.mini.as_deref(),
+                    mini: leaf.mini.as_ref().map(MiniPage::from_block),
                 };
                 view.range(start, end)
                     .unwrap()
@@ -270,7 +276,6 @@ impl Model {
     }
 
     fn check(&self) {
-        // Base pages tile the key space from unbounded to unbounded.
         let first = self.leaves.first().unwrap().base().fences().unwrap();
         let last = self.leaves.last().unwrap().base().fences().unwrap();
         assert_eq!(first.lower, Fence::Unbounded);
@@ -282,26 +287,20 @@ impl Model {
         }
 
         for leaf in &self.leaves {
-            // Base: valid, fenced, no backing leaf, Insert records only.
             let base = Page::validate(&leaf.base).unwrap();
             assert!(base.fences().is_some());
-            assert_eq!(base.backing_leaf(), None);
             assert!(
                 base.iter()
                     .all(|record| record.state.kind() == RecordKind::Insert)
             );
 
-            let Some(mini) = &leaf.mini else { continue };
-            // Mini-page: valid, unfenced, names its leaf, a class capacity.
-            let page = Page::validate(mini.block.as_ref()).unwrap();
+            let Some(block) = &leaf.mini else { continue };
+            let page = Page::validate(block.as_atomic_bytes()).unwrap();
             assert!(page.fences().is_none());
-            assert_eq!(page.backing_leaf(), Some(leaf.id));
             assert!(self.classes.as_slice().contains(&page.capacity()));
             for record in page.iter() {
                 let key = record.key.to_vec();
-                // Every buffered key lies inside its leaf's fences.
                 assert!(leaf.contains(&key));
-                // Clean records repeat the oracle.
                 match record.state {
                     RecordState::Cache(value) => {
                         assert_eq!(Some(&value.to_vec()), self.oracle.get(&key))
@@ -314,7 +313,6 @@ impl Model {
         self.scan(None, None);
     }
 
-    /// Merge every mini-page; the buffer must then be empty.
     fn finish(mut self) {
         for index in (0..self.leaves.len()).rev() {
             self.merge(index);
@@ -341,7 +339,6 @@ fn a_leaf_set_agrees_with_a_map() {
             let mut model = Model::new(capacity, max_key, max_value, seed);
             for step in 0..steps {
                 model.step();
-                // Validating every page is slow; check densely early on.
                 if step < 256 || step % 16 == 0 {
                     model.check();
                 }

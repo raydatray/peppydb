@@ -4,7 +4,7 @@ use super::leaf_map::{LeafWrite, Locked, Scratch, with_scratch};
 use super::maintain::has_clean_mini;
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::Kind;
-use bf_tree_mini_page::{LeafMut, WriteOutcome};
+use bf_tree_mini_page::{LeafMut, MiniPage, WriteOutcome};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError, RecordKind, RecordState};
 
@@ -15,15 +15,11 @@ fn write_full(page: &mut Page, key: &[u8], state: RecordState<'_>) -> Result<boo
     match state.kind() {
         RecordKind::Insert => {}
         RecordKind::Delete => return page.remove(key),
-        RecordKind::Cache | RecordKind::Phantom => {
-            page.check_key(key)?;
-            return Ok(false);
-        }
+        RecordKind::Cache | RecordKind::Phantom => return Ok(false),
     }
-    match page.try_upsert(key, state) {
-        Err(PageError::PageFull) if page.reclaimable_bytes() > 0 => {
-            page.compact();
-            page.try_upsert(key, state)?;
+    match page.upsert(key, state) {
+        Err(PageError::PageFull) if page.compact() > 0 => {
+            page.upsert(key, state)?;
         }
         result => {
             result?;
@@ -227,30 +223,34 @@ impl Tree {
     ) -> Result<Option<(Vec<u8>, Split<'t>)>, TreeError> {
         let n = self.config.leaf_capacity;
         let clean = has_clean_mini(leaf);
-        let Some(mini) = leaf.take_mini() else {
+        let Some(mini_block) = leaf.take_mini() else {
             return Ok(None);
         };
         if clean {
-            self.leaves.circular_buffer.free(mini.block);
+            self.leaves.circular_buffer.free(mini_block);
             return Ok(None);
         }
         let result = (|| {
             let base = self.leaves.load_base(leaf, &mut scratch.page[..n])?;
+            let mini = MiniPage::from_block(&mini_block);
             let mut merge = LeafMut {
                 base,
-                mini: Some(&mini),
+                mini: Some(mini),
             };
-            if merge.merge_fits()? {
-                merge.merge_in_place()?;
-                self.leaves
-                    .write_through(&mut [(leaf.id(), &mut scratch.page[..n])])?;
-                return Ok(None);
+            match merge.merge_in_place() {
+                Ok(()) => {
+                    self.leaves
+                        .write_through(&mut [(leaf.id(), &mut scratch.page[..n])])?;
+                    return Ok(None);
+                }
+                Err(PageError::PageFull) => {}
+                Err(error) => return Err(error.into()),
             }
             let mut separator = Vec::new();
             let split = self.split_leaf(leaf.id(), scratch, |base, right| {
                 separator = LeafMut {
                     base,
-                    mini: Some(&mini),
+                    mini: Some(mini),
                 }
                 .merge_split(right)?
                 .separator;
@@ -260,11 +260,11 @@ impl Tree {
         })();
         match result {
             Ok(split) => {
-                self.leaves.circular_buffer.free(mini.block);
+                self.leaves.circular_buffer.free(mini_block);
                 Ok(split)
             }
             Err(error) => {
-                leaf.put_mini(Some(mini));
+                leaf.put_mini(Some(mini_block));
                 Err(error)
             }
         }
@@ -290,8 +290,7 @@ impl Tree {
         let n = self.config.leaf_capacity;
         let right = self.leaves.alloc()?;
         let result = (|| {
-            let page = zerocopy::FromBytes::mut_from_bytes(&mut scratch.page[..n])
-                .expect("scratch holds a page");
+            let page = Page::from_bytes_mut(&mut scratch.page[..n]);
             let separator = merge(page, &mut scratch.right[..n])?;
             let mut pages = [
                 (left, &mut scratch.page[..n]),

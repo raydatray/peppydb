@@ -1,4 +1,4 @@
-use bf_tree_circular_buffer::{CircularBuffer, Kind};
+use bf_tree_circular_buffer::{Block, CircularBuffer, Kind};
 use bf_tree_page::{PageError, RecordState};
 
 use super::*;
@@ -8,8 +8,10 @@ fn classes() -> SizeClasses {
     SizeClasses::derive(512, 16, 32).unwrap()
 }
 
-fn capacity(slot: &Option<Mini>) -> usize {
-    slot.as_ref().unwrap().page().capacity()
+fn capacity(slot: &Option<Block>) -> usize {
+    MiniPage::from_block(slot.as_ref().unwrap())
+        .page()
+        .capacity()
 }
 
 /// The leaf holds exactly `n` live blocks of the circular buffer.
@@ -41,18 +43,19 @@ fn writes_climb_the_ladder_and_end_in_needs_merge() {
     assert_eq!(capacity(&slot), classes.largest());
 
     // NeedsMerge changed nothing; every record buffered before is still there.
-    let mini = slot.take().unwrap();
+    let block = slot.take().unwrap();
+    let mini = MiniPage::from_block(&block);
     let count = mini.page().len();
     assert!(count > 0);
     for i in 0..count as u8 {
         assert!(matches!(mini.lookup_marking(&[b'k', i]), Lookup::Found(_)));
     }
-    buffer.free(mini.block);
+    buffer.free(block);
     assert_eq!(buffer.used(), 0);
 }
 
 fn buffer_record(
-    slot: &mut Option<Mini>,
+    slot: &mut Option<Block>,
     buffer: &CircularBuffer,
     classes: &SizeClasses,
     key: &[u8],
@@ -78,14 +81,13 @@ fn compaction_is_chosen_when_holes_suffice() {
     buffer_record(&mut slot, &buffer, &classes, b"a", &[1; 14]);
     buffer_record(&mut slot, &buffer, &classes, b"b", &[]);
     assert_eq!(capacity(&slot), 64);
-    assert_eq!(slot.as_ref().unwrap().page().free_bytes(), 0);
     // Shrinking "a" leaves a 14-byte hole. Growing it again needs a fresh
     // 7-byte payload, which only compaction can provide.
     buffer_record(&mut slot, &buffer, &classes, b"a", &[]);
     buffer_record(&mut slot, &buffer, &classes, b"a", &[2; 6]);
     assert_eq!(capacity(&slot), 64, "compacted, not grown");
     assert_eq!(live_blocks(&buffer), 1);
-    buffer.free(slot.take().unwrap().block);
+    buffer.free(slot.take().unwrap());
 }
 
 #[test]
@@ -99,7 +101,7 @@ fn a_record_too_large_for_the_class_grows_without_compacting() {
     buffer_record(&mut slot, &buffer, &classes, &[b'z'; 16], &[2; 32]);
     assert_eq!(capacity(&slot), 128);
     assert_eq!(live_blocks(&buffer), 1);
-    buffer.free(slot.take().unwrap().block);
+    buffer.free(slot.take().unwrap());
 }
 
 #[test]
@@ -122,7 +124,7 @@ fn a_full_circular_buffer_leaves_records_and_capacity_unchanged() {
     );
     assert_eq!(result, Err(BufferError::Full));
     assert_eq!(capacity(&slot), 64);
-    let mini = slot.as_ref().unwrap();
+    let mini = MiniPage::from_block(slot.as_ref().unwrap());
     assert_eq!(mini.page().len(), 2);
     assert_eq!(mini.lookup_marking(b"c"), Lookup::Miss);
 
@@ -140,7 +142,7 @@ fn a_full_circular_buffer_leaves_records_and_capacity_unchanged() {
     assert!(empty.is_none());
 
     filler.into_iter().for_each(|block| buffer.free(block));
-    buffer.free(slot.take().unwrap().block);
+    buffer.free(slot.take().unwrap());
 }
 
 #[test]
@@ -175,7 +177,7 @@ fn growth_drops_cold_clean_records_and_keeps_dirty_ones() {
     let classes = classes();
     let buffer = CircularBuffer::new(4096, classes.as_slice(), 0).unwrap();
     let mut slot = None;
-    let cache = |slot: &mut Option<Mini>, key: &[u8]| {
+    let cache = |slot: &mut Option<Block>, key: &[u8]| {
         super::buffer(
             slot,
             &buffer,
@@ -188,13 +190,13 @@ fn growth_drops_cold_clean_records_and_keeps_dirty_ones() {
     };
     cache(&mut slot, b"cold");
     cache(&mut slot, b"hot");
-    slot.as_ref().unwrap().lookup_marking(b"hot");
+    MiniPage::from_block(slot.as_ref().unwrap()).lookup_marking(b"hot");
     // A dirty record that needs more room forces growth.
     buffer_record(&mut slot, &buffer, &classes, b"dirty", &[4; 20]);
     assert_eq!(capacity(&slot), 128);
-    let mini = slot.as_ref().unwrap();
+    let mini = MiniPage::from_block(slot.as_ref().unwrap());
     assert_eq!(mini.lookup_marking(b"cold"), Lookup::Miss);
     assert!(matches!(mini.lookup_marking(b"hot"), Lookup::Found(_)));
     assert!(matches!(mini.lookup_marking(b"dirty"), Lookup::Found(_)));
-    buffer.free(slot.take().unwrap().block);
+    buffer.free(slot.take().unwrap());
 }

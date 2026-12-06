@@ -55,11 +55,11 @@ fn expected(
 fn boundaries(tree: &Tree) -> Vec<Vec<u8>> {
     let mut fences: Vec<_> = (0..tree.leaf_count())
         .filter_map(|index| {
-            let bytes = tree
+            let mut bytes = tree
                 .leaves
                 .page_copy(LeafId::new(index as u64).unwrap())
                 .unwrap();
-            match Page::validate(&bytes).unwrap().fences()?.lower {
+            match Page::validate_bytes(&mut bytes).unwrap().fences()?.lower {
                 Fence::Key(key) => Some(key.to_vec()),
                 Fence::Unbounded => None,
             }
@@ -189,11 +189,11 @@ fn scans_skip_empty_leaves() {
 fn empty_leaves(tree: &Tree) -> usize {
     (0..tree.leaf_count())
         .filter(|&index| {
-            let bytes = tree
+            let mut bytes = tree
                 .leaves
                 .page_copy(LeafId::new(index as u64).unwrap())
                 .unwrap();
-            Page::validate(&bytes).unwrap().is_empty()
+            Page::validate_bytes(&mut bytes).unwrap().is_empty()
         })
         .count()
 }

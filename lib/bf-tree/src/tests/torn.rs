@@ -119,8 +119,7 @@ fn a_sealed_page_that_fails_validation_is_reported() {
     let mut bytes = vec![0; PAGE];
     tree.store().read(page_number, &mut bytes).unwrap();
     bytes[3] ^= 0x40; // the capacity field
-    let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(&mut bytes[..]).unwrap();
-    page.seal();
+    reseal_raw(&mut bytes);
     tree.store().write(page_number, &bytes).unwrap();
     assert!(matches!(
         Tree::open(tree.into_store()).err(),

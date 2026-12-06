@@ -1,19 +1,17 @@
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
-
-use std::ops::{Deref, DerefMut};
+use std::sync::atomic::AtomicU8;
 
 use bf_tree_circular_buffer::Block;
-use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError, RecordRef, RecordState, UpsertOutcome};
 
-use super::RefBits;
+/// Shared read view of an unfenced mini-page backed by atomic bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct MiniPage<'a>(&'a Page);
 
-/// An unfenced page whose `backing_leaf` names the leaf it overlays.
-#[derive(Debug, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-pub struct MiniPage(Page);
+/// Exclusive mutable view of an unfenced mini-page.
+#[derive(Debug)]
+pub struct MiniPageMut<'a>(&'a mut Page);
 
-/// What [`MiniPage::apply`] did.
+/// What [`MiniPageMut::apply`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Apply {
     Applied,
@@ -33,57 +31,90 @@ pub enum Lookup<'a> {
     Miss,
 }
 
-impl MiniPage {
-    /// Initialize an empty mini-page for `backing` over `bytes`. Panics unless
-    /// `bytes.len()` is a legal page capacity, as every size class is.
-    pub fn init(bytes: &mut [u8], backing: LeafId) -> &mut Self {
-        let page = Page::init(bytes).expect("size classes are legal capacities");
-        page.set_backing_leaf(Some(backing));
-        Self::from_bytes_mut(bytes)
+impl<'a> MiniPage<'a> {
+    /// View atomic bytes that hold a mini-page.
+    pub fn from_atomic(bytes: &'a [AtomicU8]) -> Self {
+        Self(Page::from_atomic(bytes))
     }
 
-    /// View bytes that hold a mini-page. Panics if they are too short for a
-    /// page header.
-    pub fn from_bytes(bytes: &[u8]) -> &Self {
-        Self::ref_from_bytes(bytes).expect("mini-page bytes hold a page header")
+    /// View a circular-buffer block that holds a mini-page.
+    pub fn from_block(block: &'a Block) -> Self {
+        Self(Page::from_atomic(block.as_atomic_bytes()))
     }
 
-    pub fn from_bytes_mut(bytes: &mut [u8]) -> &mut Self {
-        Self::mut_from_bytes(bytes).expect("mini-page bytes hold a page header")
-    }
-
-    pub fn page(&self) -> &Page {
-        &self.0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn page_mut(&mut self) -> &mut Page {
-        &mut self.0
-    }
-
-    /// The leaf this mini-page overlays.
-    pub fn backing_leaf(&self) -> LeafId {
+    pub fn page(self) -> &'a Page {
         self.0
-            .backing_leaf()
-            .expect("mini-pages name their backing leaf")
     }
 
-    /// Look up `key` with one search and mark its reference bit on a hit.
-    /// An empty key is a `Miss`.
-    pub fn lookup_marking(&self, refs: &RefBits, key: &[u8]) -> Lookup<'_> {
-        let Ok(Some(index)) = self.0.find_index(key) else {
+    /// Look up `key` with one search and set its slot's clock reference bit on
+    /// a hit. An empty key is a `Miss`.
+    pub fn lookup_marking(self, key: &[u8]) -> Lookup<'a> {
+        let Some(record) = self.0.get_marking(key) else {
             return Lookup::Miss;
         };
-        refs.mark(index);
-        match self.0.record_at(index).state {
+        match record.state {
             RecordState::Insert(value) | RecordState::Cache(value) => Lookup::Found(value),
             RecordState::Delete | RecordState::Phantom => Lookup::Absent,
         }
     }
+
+    /// Rebuild into `dst`. With `discard_cold_clean`, `Cache` and `Phantom`
+    /// records whose reference bit is clear are dropped. The copy starts with
+    /// clear reference bits. Panics if the kept records do not fit `dst`.
+    pub fn copy_into<'d>(self, dst: &'d mut [u8], discard_cold_clean: bool) -> MiniPageMut<'d> {
+        let copy = MiniPageMut::init(dst);
+        for (record, referenced) in self.0.iter_marked() {
+            if discard_cold_clean && !record.state.kind().is_dirty() && !referenced {
+                continue;
+            }
+            // Mini-pages are unfenced (empty prefix), so `suffix()` is the full key.
+            debug_assert!(record.key.prefix().is_empty());
+            copy.0
+                .upsert(record.key.suffix(), record.state)
+                .expect("the destination holds the kept records");
+        }
+        copy
+    }
+
+    /// `Insert` and `Delete` records in key order: the batch a merge applies.
+    pub fn dirty(self) -> impl Iterator<Item = RecordRef<'a>> + Clone {
+        self.0
+            .iter()
+            .filter(|record| record.state.kind().is_dirty())
+    }
 }
 
-impl MiniPage {
-    /// Insert or replace a record, keeping reference bit `i` with slot `i`.
+impl<'a> MiniPageMut<'a> {
+    /// Initialize an empty mini-page over `bytes`. Panics unless `bytes.len()`
+    /// is a legal page capacity, as every size class is.
+    pub fn init(bytes: &'a mut [u8]) -> Self {
+        Self(Page::init(bytes).expect("size classes are legal capacities"))
+    }
+
+    /// View mutable bytes that hold a mini-page.
+    pub fn from_bytes(bytes: &'a mut [u8]) -> Self {
+        Self(Page::from_bytes_mut(bytes))
+    }
+
+    /// View a circular-buffer block mutably as a mini-page.
+    pub fn from_block(block: &'a mut Block) -> Self {
+        Self(Page::from_bytes_mut(block.as_mut()))
+    }
+
+    pub fn as_ref(&self) -> MiniPage<'_> {
+        MiniPage(self.0)
+    }
+
+    pub fn page(&self) -> &Page {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_mut(&mut self) -> &mut Page {
+        self.0
+    }
+
+    /// Insert or replace a record.
     ///
     /// | Incoming | Nothing buffered | Dirty buffered | Clean buffered |
     /// | --- | --- | --- | --- |
@@ -94,112 +125,18 @@ impl MiniPage {
     /// A `Delete` of an unbuffered key leaves a tombstone, because the base
     /// page may hold the key. Returns `PageFull` or `RecordTooLarge` with the
     /// page unchanged; it never compacts or grows.
-    pub fn apply(
-        &mut self,
-        refs: &mut RefBits,
-        key: &[u8],
-        state: RecordState<'_>,
-    ) -> Result<Apply, PageError> {
-        if let Some(index) = self.0.find_index(key)?
-            && self.0.record_at(index).state.kind().is_dirty()
-            && !state.kind().is_dirty()
-        {
-            return Ok(Apply::SkippedDirty);
+    pub fn apply(&mut self, key: &[u8], state: RecordState<'_>) -> Result<Apply, PageError> {
+        let incoming_dirty = state.kind().is_dirty();
+        match self.0.upsert_if(key, state, |existing| {
+            incoming_dirty || !existing.is_dirty()
+        })? {
+            UpsertOutcome::Inserted | UpsertOutcome::Replaced => Ok(Apply::Applied),
+            UpsertOutcome::Skipped => Ok(Apply::SkippedDirty),
         }
-
-        let (outcome, index) = self.0.upsert_indexed(key, state)?;
-        if outcome == UpsertOutcome::Inserted {
-            refs.insert(index);
-        }
-        Ok(Apply::Applied)
     }
 
-    /// Pack the payloads; slot positions, and so reference bits, are kept.
+    /// Pack the payloads; slot positions and reference bits are preserved.
     pub fn compact(&mut self) -> usize {
         self.0.compact()
-    }
-
-    /// Rebuild into `dst` with the same backing leaf. With
-    /// `discard_cold_clean`, `Cache` and `Phantom` records whose bit is clear
-    /// are dropped. The caller starts the copy with clear bits. Panics if the
-    /// kept records do not fit `dst`; callers copy into a class at least as
-    /// large as the content.
-    pub fn copy_into<'d>(
-        &self,
-        refs: &RefBits,
-        dst: &'d mut [u8],
-        discard_cold_clean: bool,
-    ) -> &'d mut Self {
-        let copy = MiniPage::init(dst, self.backing_leaf());
-        let mut key = Vec::new();
-        for (index, record) in self.0.iter().enumerate() {
-            if discard_cold_clean && !record.state.kind().is_dirty() && !refs.is_set(index) {
-                continue;
-            }
-            key.clear();
-            key.extend(record.key.bytes());
-            copy.0
-                .try_insert_record(&key, record.state)
-                .expect("the destination holds the kept records");
-        }
-        copy
-    }
-
-    /// `Insert` and `Delete` records in key order: the batch a merge applies.
-    pub fn dirty(&self) -> impl Iterator<Item = RecordRef<'_>> + Clone {
-        self.0
-            .iter()
-            .filter(|record| record.state.kind().is_dirty())
-    }
-}
-
-/// One mini-page's storage: its circular-buffer block and the reference
-/// bits beside it.
-#[derive(Debug)]
-pub struct Mini {
-    pub block: Block,
-    pub refs: Box<RefBits>,
-}
-
-impl Mini {
-    /// Initialize `block` as an empty mini-page for `backing`.
-    pub fn new(mut block: Block, backing: LeafId) -> Self {
-        MiniPage::init(block.as_mut(), backing);
-        Self {
-            block,
-            refs: Box::default(),
-        }
-    }
-
-    pub fn lookup_marking(&self, key: &[u8]) -> Lookup<'_> {
-        MiniPage::from_bytes(self.block.as_ref()).lookup_marking(&self.refs, key)
-    }
-
-    pub fn apply(&mut self, key: &[u8], state: RecordState<'_>) -> Result<Apply, PageError> {
-        MiniPage::from_bytes_mut(self.block.as_mut()).apply(&mut self.refs, key, state)
-    }
-
-    /// Copy into `dst`, as [`MiniPage::copy_into`], and clear its bits.
-    pub fn copy_into(&self, dst: &mut Mini, discard_cold_clean: bool) {
-        MiniPage::from_bytes(self.block.as_ref()).copy_into(
-            &self.refs,
-            dst.block.as_mut(),
-            discard_cold_clean,
-        );
-        dst.refs.clear();
-    }
-}
-
-impl Deref for Mini {
-    type Target = MiniPage;
-
-    fn deref(&self) -> &MiniPage {
-        MiniPage::from_bytes(self.block.as_ref())
-    }
-}
-
-impl DerefMut for Mini {
-    fn deref_mut(&mut self) -> &mut MiniPage {
-        MiniPage::from_bytes_mut(self.block.as_mut())
     }
 }

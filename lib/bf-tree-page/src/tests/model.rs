@@ -17,11 +17,11 @@ fn assert_model(page: &Page, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
     let expected: Vec<_> = model.iter().map(|(key, value)| live(key, value)).collect();
     assert_eq!(actual, expected);
     for (key, value) in model {
-        assert_eq!(page.get(key), Ok(Some(live(key, value))));
+        assert_eq!(page.get(key), Some(live(key, value)));
     }
-    assert_eq!(page.get(b""), Err(PageError::EmptyKey));
-    assert_eq!(page.get(b"not-present"), Ok(None));
-    assert_eq!(page.get(b"\xff\xff"), Ok(None));
+    assert_eq!(page.get(b""), None);
+    assert_eq!(page.get(b"not-present"), None);
+    assert_eq!(page.get(b"\xff\xff"), None);
 
     // Decode independently of the production structs. State bits must be
     // zero for every record this API can create.
@@ -31,7 +31,7 @@ fn assert_model(page: &Page, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
     assert_eq!(word(2), capacity as u16);
     assert_eq!(usize::from(word(4)), payload_start - slots_end);
     assert_eq!(&bytes[6..8], &[0; 2]);
-    assert_eq!(&bytes[8..16], &[0xff; 8]);
+    assert_eq!(&bytes[8..16], &[0; 8]);
     assert_eq!(&bytes[16..24], &[0; 8]);
     assert_eq!(&bytes[24..28], &[0xff; 4], "no leaf stamp");
     assert_eq!(&bytes[28..32], &[0; 4], "not sealed");
@@ -60,6 +60,9 @@ fn assert_model(page: &Page, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
 }
 
 fn model_insert(page: &mut Page, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8], value: &[u8]) {
+    if model.contains_key(key) {
+        return;
+    }
     let usable = page.as_bytes().len() - 32;
     let required = 8 + key.len() + value.len();
     let used: usize = model
@@ -70,26 +73,19 @@ fn model_insert(page: &mut Page, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, key: &[
         Err(PageError::EmptyKey)
     } else if required > usable {
         Err(PageError::RecordTooLarge)
-    } else if model.contains_key(key) {
-        Err(PageError::DuplicateKey)
     } else if used + required > usable {
         Err(PageError::PageFull)
     } else {
-        Ok(())
+        Ok(UpsertOutcome::Inserted)
     };
     let before = page.as_bytes().to_vec();
-    assert_eq!(page.try_insert(key, value), expected);
+    assert_eq!(page.upsert(key, RecordState::Insert(value)), expected);
     if expected.is_ok() {
         model.insert(key.to_vec(), value.to_vec());
     } else {
         assert_eq!(page.as_bytes(), before);
     }
-    if !key.is_empty() {
-        assert_eq!(
-            page.get(key),
-            Ok(model.get(key).map(|value| live(key, value)))
-        );
-    }
+    assert_eq!(page.get(key), model.get(key).map(|value| live(key, value)));
     assert_model(page, model);
 }
 
@@ -97,8 +93,18 @@ fn model_insert(page: &mut Page, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, key: &[
 fn deterministic_sequences_match_ordered_map() {
     // Powers of two, upstream's default mini-page sizes that are not
     // powers of two, and 4032, the largest such supported capacity.
-    for capacity in [64, 128, 256, 448, 512, 832, 1024, 1600, 2048, 4032, 4096] {
-        let count = (capacity / 10 + 16).min(420);
+    let capacities: &[usize] = if cfg!(miri) {
+        &[64]
+    } else {
+        &[64, 128, 256, 448, 512, 832, 1024, 1600, 2048, 4032, 4096]
+    };
+    let orders = if cfg!(miri) { 1 } else { 3 };
+    for &capacity in capacities {
+        let count = if cfg!(miri) {
+            4
+        } else {
+            (capacity / 10 + 16).min(420)
+        };
         let mut keys: Vec<_> = (0..count as u16)
             .map(|index| index.to_be_bytes().to_vec())
             .collect();
@@ -110,7 +116,7 @@ fn deterministic_sequences_match_ordered_map() {
             b"\xff".to_vec(),
         ]);
         keys.sort();
-        for order in 0..3 {
+        for order in 0..orders {
             let mut indices: Vec<_> = (0..keys.len()).collect();
             match order {
                 0 => {}
@@ -119,7 +125,8 @@ fn deterministic_sequences_match_ordered_map() {
                     indices.sort_unstable_by_key(|&index| (index as u32).wrapping_mul(0x9e37_79b9))
                 }
             }
-            for profile in 0..2 {
+            let profiles_n = if cfg!(miri) { 1 } else { 2 };
+            for profile in 0..profiles_n {
                 let mut storage = vec![0xa5; capacity];
                 let page = Page::init(&mut storage).unwrap();
                 let mut model = BTreeMap::new();
@@ -260,8 +267,8 @@ impl MutationModel {
         self.structural_bytes() + records
     }
 
-    fn write(&mut self, page: &mut Page, key: &[u8], state: RecordState<'_>, distinct: bool) {
-        let mut incoming = ModelRecord::new(state);
+    fn write(&mut self, page: &mut Page, key: &[u8], state: RecordState<'_>, skip_existing: bool) {
+        let incoming = ModelRecord::new(state);
         let old = self.records.get(key);
         let key_error = self.key_error(key);
         // Size matters only for in-range keys, which all share the prefix.
@@ -271,7 +278,7 @@ impl MutationModel {
             0
         };
         let allocation = old.map_or(required, |old| {
-            if incoming.kind != 1 && incoming.stored.len() > old.stored.len() {
+            if !skip_existing && incoming.stored.len() > old.stored.len() {
                 required - 8
             } else {
                 0
@@ -281,8 +288,8 @@ impl MutationModel {
             Err(error)
         } else if required > self.capacity - self.structural_bytes() {
             Err(PageError::RecordTooLarge)
-        } else if distinct && old.is_some() {
-            Err(PageError::DuplicateKey)
+        } else if skip_existing && old.is_some() {
+            Ok(UpsertOutcome::Skipped)
         } else if allocation > self.gap {
             Err(PageError::PageFull)
         } else {
@@ -293,30 +300,27 @@ impl MutationModel {
             })
         };
         let before = page.as_bytes().to_vec();
-        let actual = if distinct {
-            page.try_insert_record(key, state)
-                .map(|()| UpsertOutcome::Inserted)
+        let actual = if skip_existing {
+            page.upsert_if(key, state, |_| false)
         } else {
-            page.try_upsert(key, state)
+            page.upsert(key, state)
         };
         assert_eq!(
             actual,
             expected,
-            "key={key:?}, kind={}, length={}, gap={}, distinct={distinct}",
+            "key={key:?}, kind={}, length={}, gap={}, skip_existing={skip_existing}",
             incoming.kind,
             incoming.stored.len(),
             self.gap
         );
-        if actual.is_ok() {
-            if let Some(old) = old
-                && incoming.kind == 1
-            {
-                incoming.stored.clone_from(&old.stored);
+        match actual {
+            Ok(UpsertOutcome::Inserted | UpsertOutcome::Replaced) => {
+                self.records.insert(key.to_vec(), incoming);
+                self.gap -= allocation;
             }
-            self.records.insert(key.to_vec(), incoming);
-            self.gap -= allocation;
-        } else {
-            assert_eq!(page.as_bytes(), before);
+            Ok(UpsertOutcome::Skipped) | Err(_) => {
+                assert_eq!(page.as_bytes(), before);
+            }
         }
     }
 
@@ -359,7 +363,7 @@ impl MutationModel {
         let keys: Vec<_> = page.iter().map(|record| record.key.to_vec()).collect();
         assert!(keys.iter().eq(self.records.keys()));
         for (key, record) in &self.records {
-            assert_eq!(page.get(key), Ok(Some(record.borrow(key))));
+            assert_eq!(page.get(key), Some(record.borrow(key)));
         }
         for key in [
             b"".as_slice(),
@@ -374,10 +378,7 @@ impl MutationModel {
             b"z",
             b"\xff\xff",
         ] {
-            let expected = self.key_error(key).map_or_else(
-                || Ok(self.records.get(key).map(|record| record.borrow(key))),
-                Err,
-            );
+            let expected = self.records.get(key).map(|record| record.borrow(key));
             assert_eq!(page.get(key), expected);
         }
         for (start, end) in [
@@ -560,18 +561,31 @@ fn mixed_mutations_match_physical_and_logical_models() {
         b"z".to_vec(),
         b"\xff".to_vec(),
     ]);
-    for capacity in [64, 128, 256, 448, 512, 832, 1024, 1600, 2048, 4032, 4096] {
-        for fences in profiles {
-            for seed in [1_u64, 0xfeed_beef] {
+    let (capacities, seeds, steps): (&[usize], &[u64], usize) = if cfg!(miri) {
+        (&[128], &[1_u64], 6)
+    } else {
+        (
+            &[64, 128, 256, 448, 512, 832, 1024, 1600, 2048, 4032, 4096],
+            &[1_u64, 0xfeed_beef],
+            384,
+        )
+    };
+    let profiles_slice = if cfg!(miri) {
+        &profiles[..1]
+    } else {
+        &profiles[..]
+    };
+    for &capacity in capacities {
+        for &fences in profiles_slice {
+            for &seed in seeds {
                 let mut storage = vec![0xcc; capacity + 1];
                 let page = match fences {
                     None => Page::init(&mut storage[1..]).unwrap(),
                     Some(fences) => Page::init_with_fences(&mut storage[1..], fences).unwrap(),
                 };
-                page.header
-                    .count_and_flags
-                    .set(page.header.count_and_flags.get() | 0x2000);
-                page.as_mut_bytes()[8..32].fill(0xa5);
+                let flags = page.header().count_and_flags.get() | 0x2000;
+                page.header_mut().count_and_flags.set(flags);
+                page.as_bytes_mut()[8..32].fill(0xa5);
                 let mut model = MutationModel::new(capacity, fences);
                 model.check(page);
                 let mut random = seed;
@@ -581,7 +595,7 @@ fn mixed_mutations_match_physical_and_logical_models() {
                         .wrapping_add(1442695040888963407);
                     (random >> 32) as usize
                 };
-                for step in 0..384 {
+                for step in 0..steps {
                     let key = &keys[next() % keys.len()];
                     let length = [0, 1, 2, 3, 7, 23, 31, capacity / 4, capacity][next() % 9];
                     let value: Vec<_> = (0..length).map(|index| (index ^ step) as u8).collect();
@@ -615,6 +629,7 @@ fn mixed_mutations_match_physical_and_logical_models() {
     }
 }
 
+#[cfg(not(miri))]
 #[test]
 fn fenced_compaction_preserves_counts_above_255_and_mixed_states() {
     let profiles: [(Fences<&[u8]>, &[u8]); 2] = [
@@ -638,10 +653,9 @@ fn fenced_compaction_preserves_counts_above_255_and_mixed_states() {
         let key = |index: u16| [key_prefix, &index.to_be_bytes()].concat();
         let mut storage = [0; 4096];
         let page = Page::init_with_fences(&mut storage, fences).unwrap();
-        page.header
-            .count_and_flags
-            .set(page.header.count_and_flags.get() | 0x2000);
-        page.as_mut_bytes()[8..32].fill(0xa5);
+        let flags = page.header().count_and_flags.get() | 0x2000;
+        page.header_mut().count_and_flags.set(flags);
+        page.as_bytes_mut()[8..32].fill(0xa5);
         let mut model = MutationModel::new(4096, Some(fences));
         assert_eq!(model.prefix_len, key_prefix.len());
         for index in 0_u16..280 {

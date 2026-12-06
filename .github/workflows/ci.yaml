@@ -46,7 +46,7 @@ jobs:
               "rustfmt.toml",
           }
           CODE_ROOTS = ("bin/", "lib/", "proto/")
-          UNSAFE_PACKAGES = {"//lib/bf-tree-circular-buffer"}
+          UNSAFE_PACKAGES = {"//lib/bf-tree-circular-buffer", "//lib/bf-tree-page"}
 
           def uquery(expr):
               out = subprocess.check_output(
@@ -180,7 +180,7 @@ jobs:
       - name: Install DotSlash
         run: tools/ci/install-dotslash
       - name: Run Miri tests
-        run: tools/buck2 test @build/mode/miri '//lib/bf-tree-circular-buffer:bf-tree-circular-buffer-unittest[miri]'
+        run: tools/buck2 test @build/mode/miri '//lib/bf-tree-circular-buffer:bf-tree-circular-buffer-unittest[miri]' '//lib/bf-tree-page:bf-tree-page-unittest[miri]'
 
   cargo:
     runs-on: ubuntu-latest

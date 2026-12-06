@@ -22,7 +22,7 @@ fn key(i: u32) -> [u8; 4] {
 fn is_mini(tree: &Tree, id: LeafId) -> bool {
     matches!(
         tree.leaves.read(id).unwrap().residency(),
-        Residency::Mini { .. }
+        Residency::Mini(_)
     )
 }
 

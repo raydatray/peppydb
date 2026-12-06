@@ -1,8 +1,8 @@
-use bf_tree_circular_buffer::{CircularBuffer, Kind};
+use bf_tree_circular_buffer::{Block, CircularBuffer, Kind};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{PageError, RecordState};
 
-use super::{Apply, Mini, SizeClasses};
+use super::{Apply, MiniPage, MiniPageMut, SizeClasses};
 
 /// Slot directory bytes per record.
 const SLOT_BYTES: usize = 8;
@@ -35,10 +35,9 @@ pub enum BufferError {
 /// A missing mini-page is allocated at the smallest class that holds the
 /// record. A full one is compacted when that frees enough room, and
 /// otherwise copied into the next class, dropping cold clean records. At the
-/// largest class the result is [`WriteOutcome::NeedsMerge`]. `leaf` is both
-/// the block's owner and the mini-page's backing leaf.
+/// largest class the result is [`WriteOutcome::NeedsMerge`].
 pub fn buffer(
-    slot: &mut Option<Mini>,
+    slot: &mut Option<Block>,
     circular_buffer: &CircularBuffer,
     leaf: LeafId,
     classes: &SizeClasses,
@@ -55,14 +54,16 @@ pub fn buffer(
 
     let fresh = slot.is_none();
     if fresh {
-        let block = circular_buffer
+        let mut block = circular_buffer
             .alloc(first_class, Kind::Mini, leaf)
             .ok_or(BufferError::Full)?;
-        *slot = Some(Mini::new(block, leaf));
+        MiniPageMut::init(block.as_mut());
+        *slot = Some(block);
     }
 
     loop {
-        let mini = slot.as_mut().expect("the slot holds a mini-page");
+        let block = slot.as_mut().expect("the slot holds a mini-page");
+        let mut mini = MiniPageMut::from_block(block);
         let error = match mini.apply(key, state) {
             Ok(Apply::Applied) => return Ok(WriteOutcome::Buffered),
             Ok(Apply::SkippedDirty) => return Ok(WriteOutcome::SkippedDirty),
@@ -71,9 +72,7 @@ pub fn buffer(
 
         match error {
             // Holes can make room without a copy.
-            PageError::PageFull if mini.page().reclaimable_bytes() > 0 => {
-                mini.compact();
-            }
+            PageError::PageFull if mini.compact() > 0 => {}
             // `RecordTooLarge` means the record does not fit even an empty page
             // of this class; only growth helps.
             PageError::PageFull | PageError::RecordTooLarge => {
@@ -83,18 +82,18 @@ pub fn buffer(
                 };
                 // Allocate before taking the old mini-page out, so a full
                 // circular buffer leaves the slot intact.
-                let block = circular_buffer
+                let mut grown = circular_buffer
                     .alloc(next, Kind::Mini, leaf)
                     .ok_or(BufferError::Full)?;
-                let mut grown = Mini::new(block, leaf);
-                mini.copy_into(&mut grown, true);
+                MiniPage::from_block(slot.as_ref().expect("the slot holds a mini-page"))
+                    .copy_into(grown.as_mut(), true);
                 let old = slot.replace(grown).expect("the slot held a mini-page");
-                circular_buffer.free(old.block);
+                circular_buffer.free(old);
             }
             error => {
                 if fresh {
-                    let mini = slot.take().expect("allocated above");
-                    circular_buffer.free(mini.block);
+                    let old = slot.take().expect("allocated above");
+                    circular_buffer.free(old);
                 }
                 return Err(error.into());
             }

@@ -2,7 +2,9 @@ use std::cell::RefCell;
 
 use super::{TreeConfig, TreeError};
 use bf_tree_circular_buffer::{Block, CircularBuffer, Victim};
-use bf_tree_mini_page::{BufferError, Mini, MiniPage, RefBits, SizeClasses, WriteOutcome};
+#[cfg(test)]
+use bf_tree_mini_page::MiniPageMut;
+use bf_tree_mini_page::{BufferError, MiniPage, SizeClasses, WriteOutcome};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError};
 use bf_tree_store::{PageNumber, PageStore};
@@ -56,31 +58,49 @@ pub(super) struct LeafMap {
 }
 
 #[derive(Debug, Default)]
+enum CachedBlock {
+    #[default]
+    None,
+    Mini(Block),
+    Full {
+        block: Block,
+        dirty: bool,
+    },
+}
+
+impl CachedBlock {
+    fn block(&self) -> Option<&Block> {
+        match self {
+            Self::None => None,
+            Self::Mini(block) | Self::Full { block, .. } => Some(block),
+        }
+    }
+
+    fn take(&mut self) -> Option<Block> {
+        match std::mem::take(self) {
+            Self::None => None,
+            Self::Mini(block) | Self::Full { block, .. } => Some(block),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct LeafEntry {
     /// The ID names no leaf: a hole left by a leaf that was never written,
     /// or a discarded split half.
     freed: bool,
-    /// A circular-buffer block holding this leaf's mini-page, or, without
-    /// `refs`, its full page.
-    block: Option<Block>,
-    /// Reference bits for the mini-page's slots; `Some` exactly when the
-    /// block is a mini-page.
-    refs: Option<Box<RefBits>>,
+    /// A circular-buffer block holding this leaf's mini-page or cached full page.
+    cached: CachedBlock,
     /// Changes (wrapping) on every block change: allocation, growth,
     /// relocation, merge, promotion. A read's hint applies only if it is
     /// unchanged.
     version: u32,
-    /// A full page is newer than the store. False in every other state.
-    dirty: bool,
 }
 
 /// What a leaf holds in memory besides its base page in the store.
 pub(super) enum Residency<'e> {
     Base,
-    Mini {
-        page: &'e MiniPage,
-        refs: &'e RefBits,
-    },
+    Mini(MiniPage<'e>),
     /// The circular buffer holds the complete leaf; it answers every key in
     /// the leaf's range.
     Full(&'e Page),
@@ -88,15 +108,12 @@ pub(super) enum Residency<'e> {
 
 impl LeafEntry {
     fn residency(&self) -> Residency<'_> {
-        match (&self.block, &self.refs) {
-            (Some(block), Some(refs)) => Residency::Mini {
-                page: MiniPage::from_bytes(block.as_ref()),
-                refs,
-            },
-            (Some(block), None) => Residency::Full(
-                zerocopy::FromBytes::ref_from_bytes(block.as_ref()).expect("a full page"),
-            ),
-            (None, _) => Residency::Base,
+        match &self.cached {
+            CachedBlock::Mini(block) => Residency::Mini(MiniPage::from_block(block)),
+            CachedBlock::Full { block, .. } => {
+                Residency::Full(Page::from_atomic(block.as_atomic_bytes()))
+            }
+            CachedBlock::None => Residency::Base,
         }
     }
 
@@ -141,7 +158,7 @@ impl Locked for LeafRead<'_> {
     }
 
     fn block_addr(&self) -> Option<usize> {
-        self.entry.block.as_ref().map(Block::addr)
+        self.entry.cached.block().map(Block::addr)
     }
 }
 
@@ -159,66 +176,68 @@ impl Locked for LeafWrite<'_> {
     }
 
     fn block_addr(&self) -> Option<usize> {
-        self.entry.block.as_ref().map(Block::addr)
+        self.entry.cached.block().map(Block::addr)
     }
 }
 
 impl LeafWrite<'_> {
-    /// Move the mini-page's two handles out of the entry; no bytes move.
+    /// Move the mini-page's block out of the entry; no bytes move.
     /// Bumps the version: whatever goes back may be a different block.
     /// A full page is left in place, and `None` returned.
-    pub(super) fn take_mini(&mut self) -> Option<Mini> {
+    pub(super) fn take_mini(&mut self) -> Option<Block> {
         self.entry.bump();
-        let refs = self.entry.refs.take()?;
-        let block = self.entry.block.take().expect("refs come with a block");
-        Some(Mini { block, refs })
+        match self.entry.cached {
+            CachedBlock::Mini(_) => self.entry.cached.take(),
+            CachedBlock::Full { .. } | CachedBlock::None => None,
+        }
     }
 
     /// Move a full page's block and dirty flag out of the entry; the leaf
     /// becomes `Base`. `None` unless the leaf is `Full`.
     pub(super) fn take_full(&mut self) -> Option<(Block, bool)> {
-        if self.entry.refs.is_some() || self.entry.block.is_none() {
+        if !matches!(self.entry.cached, CachedBlock::Full { .. }) {
             return None;
         }
         self.entry.bump();
-        let dirty = std::mem::take(&mut self.entry.dirty);
-        Some((self.entry.block.take().expect("checked above"), dirty))
+        match std::mem::take(&mut self.entry.cached) {
+            CachedBlock::Full { block, dirty } => Some((block, dirty)),
+            _ => unreachable!("checked above"),
+        }
     }
 
     /// Make the leaf `Full` with `block`, which holds its complete page.
     pub(super) fn set_full(&mut self, block: Block, dirty: bool) {
-        debug_assert!(self.entry.block.is_none());
+        debug_assert!(matches!(self.entry.cached, CachedBlock::None));
         self.entry.bump();
-        self.entry.block = Some(block);
-        self.entry.dirty = dirty;
+        self.entry.cached = CachedBlock::Full { block, dirty };
     }
 
     /// The full page, for a direct write. Does not bump the version: no hint
     /// depends on a full page's content.
     pub(super) fn full_mut(&mut self) -> Option<&mut Page> {
-        if self.entry.refs.is_some() {
-            return None;
+        match &mut self.entry.cached {
+            CachedBlock::Full { block, .. } => Some(Page::from_bytes_mut(block.as_mut())),
+            CachedBlock::Mini(_) | CachedBlock::None => None,
         }
-        let block = self.entry.block.as_mut()?;
-        Some(zerocopy::FromBytes::mut_from_bytes(block.as_mut()).expect("a full page"))
     }
 
     pub(super) fn mark_dirty(&mut self) {
-        debug_assert!(self.entry.block.is_some() && self.entry.refs.is_none());
-        self.entry.dirty = true;
+        match &mut self.entry.cached {
+            CachedBlock::Full { dirty, .. } => *dirty = true,
+            _ => debug_assert!(false, "only a full page can be marked dirty"),
+        }
     }
 
     #[cfg(test)]
     pub(super) fn is_dirty(&self) -> bool {
-        self.entry.dirty
+        matches!(self.entry.cached, CachedBlock::Full { dirty: true, .. })
     }
 
-    /// Move a mini-page's handles back into the entry.
-    pub(super) fn put_mini(&mut self, mini: Option<Mini>) {
-        debug_assert!(self.entry.block.is_none());
-        if let Some(Mini { block, refs }) = mini {
-            self.entry.block = Some(block);
-            self.entry.refs = Some(refs);
+    /// Move a mini-page's block back into the entry.
+    pub(super) fn put_mini(&mut self, mini: Option<Block>) {
+        debug_assert!(matches!(self.entry.cached, CachedBlock::None));
+        if let Some(block) = mini {
+            self.entry.cached = CachedBlock::Mini(block);
         }
     }
 }
@@ -298,9 +317,7 @@ impl LeafMap {
     pub(super) fn release_blocks(&mut self) {
         for entry in self.entries.iter() {
             let mut entry = entry.write();
-            entry.refs = None;
-            entry.dirty = false;
-            if let Some(block) = entry.block.take() {
+            if let Some(block) = entry.cached.take() {
                 self.circular_buffer.free(block);
             }
         }
@@ -338,13 +355,15 @@ impl LeafMap {
     /// Write a dirty full page back to the store and mark it clean. Nothing
     /// to do for a clean full page or any other residency.
     pub(super) fn write_back(&self, leaf: &mut LeafWrite<'_>) -> Result<(), TreeError> {
-        if !leaf.entry.dirty || leaf.entry.refs.is_some() {
+        let id = leaf.id;
+        let CachedBlock::Full { block, dirty } = &mut leaf.entry.cached else {
+            return Ok(());
+        };
+        if !*dirty {
             return Ok(());
         }
-        let id = leaf.id;
-        let block = leaf.entry.block.as_mut().expect("a dirty leaf is full");
         self.write_through(&mut [(id, block.as_mut())])?;
-        leaf.entry.dirty = false;
+        *dirty = false;
         Ok(())
     }
 
@@ -361,8 +380,8 @@ impl LeafMap {
     /// Whether `leaf`'s entry still holds the block that `victim` names.
     pub(super) fn holds(&self, leaf: &LeafWrite<'_>, victim: &Victim) -> bool {
         leaf.entry
-            .block
-            .as_ref()
+            .cached
+            .block()
             .is_some_and(|block| block.is(victim))
     }
 
@@ -382,7 +401,7 @@ impl LeafMap {
     pub(super) fn buffered(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.read().refs.is_some())
+            .filter(|entry| matches!(entry.read().cached, CachedBlock::Mini(_)))
             .count()
     }
 
@@ -492,10 +511,9 @@ impl LeafMap {
             other => TreeError::Page(other),
         };
         if cfg!(debug_assertions) {
-            Page::validate(buf).map_err(corrupt)?;
+            Page::validate_bytes(buf).map_err(corrupt)?;
         }
-        Page::check_header(buf, buf.len()).map_err(corrupt)?;
-        let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(buf).expect("checked above");
+        let page = Page::check_header(buf, buf.len()).map_err(corrupt)?;
         if page.leaf() != Some(id) {
             return Err(TreeError::CorruptLeaf {
                 id,
@@ -530,11 +548,11 @@ impl LeafMap {
                 self.entry(*id)?.try_read().is_none(),
                 "the caller holds the leaf's exclusive lock"
             );
-            let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(bytes)
-                .map_err(|_| TreeError::Page(PageError::Corrupt("buffer is not a page")))?;
-            page.set_write_seq(seq);
-            page.set_leaf(Some(*id))?;
-            page.seal(); // last: the checksum covers the stamps
+            if bytes.len() < 32 {
+                return Err(TreeError::Page(PageError::Corrupt("buffer is not a page")));
+            }
+            let page = Page::from_bytes_mut(bytes);
+            page.seal(*id, seq)?;
             let page_number = self.store.alloc()?;
             if let Err(error) = self.store.write(page_number, bytes) {
                 // The bytes may have landed anyway, under a sequence that a
@@ -654,8 +672,8 @@ impl LeafMap {
         records: &[(&[u8], bf_tree_page::RecordState<'_>)],
     ) -> Result<(), TreeError> {
         let mut leaf = self.write(id)?;
-        let mut mini = match leaf.take_mini() {
-            Some(mini) => mini,
+        let mut block = match leaf.take_mini() {
+            Some(block) => block,
             None => {
                 let bytes: usize = records
                     .iter()
@@ -665,34 +683,27 @@ impl LeafMap {
                     .classes
                     .smallest_for(bytes)
                     .ok_or(TreeError::Page(PageError::RecordTooLarge))?;
-                let block = self
+                let mut block = self
                     .circular_buffer
                     .alloc(class, bf_tree_circular_buffer::Kind::Mini, id)
                     .ok_or(TreeError::InvalidConfig("circular buffer full"))?;
-                Mini::new(block, id)
+                MiniPageMut::init(block.as_mut());
+                block
             }
         };
+        let mut mini = MiniPageMut::from_block(&mut block);
         let applied = records
             .iter()
             .try_for_each(|(key, state)| mini.apply(key, *state).map(drop));
-        leaf.put_mini(Some(mini));
+        leaf.put_mini(Some(block));
         Ok(applied?)
-    }
-
-    /// Point leaf `id`'s mini-page at another leaf, to test the checker.
-    pub(super) fn corrupt_mini_backing(&self, id: LeafId, other: LeafId) {
-        let mut leaf = self.write(id).unwrap();
-        let mut mini = leaf.take_mini().expect("a mini-page");
-        let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(mini.block.as_mut()).unwrap();
-        page.set_backing_leaf(Some(other));
-        leaf.put_mini(Some(mini));
     }
 
     /// A copy of leaf `id`'s mini-page bytes, if it has one.
     pub(super) fn mini_copy(&self, id: LeafId) -> Option<Vec<u8>> {
         let leaf = self.read(id).ok()?;
         match leaf.residency() {
-            Residency::Mini { page, .. } => Some(zerocopy::IntoBytes::as_bytes(page).to_vec()),
+            Residency::Mini(mini) => Some(Self::copy_page_bytes(mini.page())),
             Residency::Full(_) | Residency::Base => None,
         }
     }
@@ -704,11 +715,18 @@ impl LeafMap {
         // A full page is the leaf's current base page, possibly newer than
         // the store.
         if let Residency::Full(page) = leaf.residency() {
-            return Ok(zerocopy::IntoBytes::as_bytes(page).to_vec());
+            return Ok(Self::copy_page_bytes(page));
         }
         let mut bytes = vec![0; self.store.page_size()];
         self.load_base(&leaf, &mut bytes)?;
         Ok(bytes)
+    }
+
+    fn copy_page_bytes(page: &Page) -> Vec<u8> {
+        page.as_atomic()
+            .iter()
+            .map(|byte| byte.load(std::sync::atomic::Ordering::Relaxed))
+            .collect()
     }
 
     /// Overwrite leaf `id`'s base page under its exclusive lock, without

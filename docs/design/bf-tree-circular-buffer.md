@@ -60,8 +60,10 @@ stateDiagram-v2
 
 ## Safety and verification
 
-`bf-tree-circular-buffer` is the only crate on `tools/check-unsafe`
-(`slab.rs`, `block.rs`, `state.rs`). Safety rests on five invariants:
+`bf-tree-circular-buffer` is one of two crates on `tools/check-unsafe`
+(alongside `bf-tree-page`; see [build system](build-system.md#strict-by-default)),
+with `unsafe` confined to `slab.rs`, `block.rs`, and `state.rs`. Safety rests
+on five invariants:
 
 1. **Disjoint live handles.** Ranges come only from `tail` or an unlinked
    `Freed` hole, never overlap, and `retire` panics unless `free` already

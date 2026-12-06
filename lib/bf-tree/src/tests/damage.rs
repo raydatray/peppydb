@@ -106,9 +106,8 @@ fn a_page_naming_another_leaf_fails_the_load() {
 fn a_stored_page_without_a_leaf_or_with_a_huge_leaf_id_fails_the_open() {
     let (tree, _dir) = flushed(false);
     damage(&tree, leaf(1), |bytes| {
-        let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(&mut bytes[..]).unwrap();
-        page.set_leaf(None).unwrap();
-        page.seal();
+        bytes[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        reseal_raw(bytes);
     });
     assert_eq!(
         Tree::open(tree.into_store()).err(),

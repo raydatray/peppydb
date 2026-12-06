@@ -692,21 +692,13 @@ the [caching design](bf-tree-caching.md#deferral).
 A split that wrote its pages but has not yet published its separator still
 holds X on the left leaf, so no thread observes the intermediate state.
 
-As a guard against protocol bugs, `get_with` looks a key up in the base
-page or a full page with `Page::get_routed`, which asserts in debug builds
-that the key lies within the page's fences. A failure is a panic in debug
-builds. Release builds skip the check: a key that reached the leaf by a
-validated route is within the fences by construction (plan 0023; see
-[shared pages](bf-tree-pages.md#routed-lookups)). Before plan 0023,
-`get_with` checked the fences in every build and returned the internal
-error `TreeError::Page(PageError::KeyOutOfRange)`. Scans
-apply the cursor as the lower bound in every leaf instead. A blind write
-loads no base page, so a misrouted record is caught when its leaf merges:
-the merge's batch check rejects a key outside the base page's fences with
-the same error. `check_invariants` also checks that every buffered key lies
-within its leaf's fences. Under plan 0012's global version, removing the
-version bump from `install` made the concurrent model test fail in 10 of
-10 runs with this error.
+`get_with` looks a key up in the base page or a full page with `Page::get`,
+which binary-searches directly without decoding fences (see
+[shared pages](bf-tree-pages.md#preview-first-search)). Scans apply the
+cursor as the lower bound in every leaf instead. A blind write loads no base
+page, so a misrouted record is caught when its leaf merges: the merge's batch
+check rejects a key outside the base page's fences. `check_invariants` also
+checks that every buffered key lies within its leaf's fences.
 
 ## Guarantees
 

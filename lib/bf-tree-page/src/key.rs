@@ -61,31 +61,41 @@ impl<'p> KeyRef<'p> {
     pub fn to_vec(self) -> Vec<u8> {
         [self.prefix, self.suffix].concat()
     }
+
+    /// Drop the first `omitted` bytes without allocating.
+    pub(crate) fn skip(self, omitted: usize) -> Self {
+        if omitted <= self.prefix.len() {
+            Self::new(&self.prefix[omitted..], self.suffix)
+        } else {
+            Self::new(b"", &self.suffix[omitted - self.prefix.len()..])
+        }
+    }
+
+    /// Copy all logical bytes into `dst`, whose length must equal `self.len()`.
+    pub(crate) fn copy_into(self, dst: &mut [u8]) {
+        let p = self.prefix.len();
+        dst[..p].copy_from_slice(self.prefix);
+        dst[p..].copy_from_slice(self.suffix);
+    }
 }
 
 /// Lexicographic order of two byte strings. When the common length is at
-/// most 8, compares it as one big-endian `u64` and then the lengths, with
-/// no out-of-line `memcmp`; longer strings use slice order.
+/// most 8, compares inline byte-by-byte to avoid an out-of-line `memcmp`;
+/// longer strings use slice order.
 #[inline]
-pub(crate) fn cmp_short(a: &[u8], b: &[u8]) -> Ordering {
+fn cmp_short(a: &[u8], b: &[u8]) -> Ordering {
     let common = a.len().min(b.len());
     if common > 8 {
         return a.cmp(b);
     }
-    padded_word(&a[..common])
-        .cmp(&padded_word(&b[..common]))
-        .then(a.len().cmp(&b.len()))
-}
 
-/// Up to 8 bytes as a big-endian `u64`, zero-padded on the right. For two
-/// strings, a strict inequality of their words is their lexicographic
-/// order: at the first differing byte either both bytes are real, or the
-/// padded one ends a shorter string that is a prefix of the other.
-#[inline]
-pub(crate) fn padded_word(bytes: &[u8]) -> u64 {
-    let mut word = [0; 8];
-    word[..bytes.len()].copy_from_slice(bytes);
-    u64::from_be_bytes(word)
+    for (&x, &y) in a[..common].iter().zip(&b[..common]) {
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+
+    a.len().cmp(&b.len())
 }
 
 impl<'p> From<&'p [u8]> for KeyRef<'p> {
