@@ -4,38 +4,38 @@
   "name": "rust-project",
   "platforms": {
     "macos-aarch64": {
-      "size": 978391,
+      "size": 815606,
       "hash": "blake3",
-      "digest": "ef611e3d53a6ebcd892e846fed41cedc22f081d8a311d07d1024ee51cc7967bd",
+      "digest": "b12e1f543d0f125dea612a9c1532da832b1e1d3a55699cf938707e503822b53a",
       "format": "zst",
       "path": "rust-project-aarch64-apple-darwin",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-11-01/rust-project-aarch64-apple-darwin.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-aarch64-apple-darwin.zst"
         }
       ]
     },
     "linux-x86_64": {
-      "size": 1207498,
+      "size": 1005895,
       "hash": "blake3",
-      "digest": "0c89222103e97526f139311c8ed24a534c036816d4328e2f3078fdaa132f2ed0",
+      "digest": "0e5a8e5addc4d745a73d35b60dda603b3bf77d79434d6c79f16089194ea1b87d",
       "format": "zst",
       "path": "rust-project-x86_64-unknown-linux-musl",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-11-01/rust-project-x86_64-unknown-linux-musl.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-x86_64-unknown-linux-musl.zst"
         }
       ]
     },
     "linux-aarch64": {
-      "size": 1135169,
+      "size": 936174,
       "hash": "blake3",
-      "digest": "a820b6758123d27ce386de6bd62d17b3e96915ce684c5c34250b6ab58b305089",
+      "digest": "6e1ff4203a2dccbccc6857741e0276ebc06dccbd62e1a460b8f41a0133d75231",
       "format": "zst",
       "path": "rust-project-aarch64-unknown-linux-musl",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-11-01/rust-project-aarch64-unknown-linux-musl.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-aarch64-unknown-linux-musl.zst"
         }
       ]
     }
