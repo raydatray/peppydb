@@ -162,24 +162,22 @@ impl Model {
 
     fn merge(&mut self, index: usize) {
         let leaf = &mut self.leaves[index];
-        let mini_view = leaf.mini.as_ref().map(MiniPage::from_block);
-        let mut leaf_mut = LeafMut {
-            base: Page::from_atomic_mut(&mut leaf.base),
-            mini: mini_view,
+        let Some(block) = leaf.mini.take() else {
+            return;
         };
+        let base = Page::from_atomic_mut(&mut leaf.base);
+        let mini = MiniPage::from_block(&block);
         let mut right = None;
-        match leaf_mut.merge_in_place() {
+        match base.merge_batch_in_place(mini.dirty()) {
             Ok(()) => {}
             Err(bf_tree_page::PageError::PageFull) => {
                 let mut bytes = vec![0; self.capacity];
-                leaf_mut.merge_split(&mut bytes).unwrap();
+                base.merge_batch_split(&mut bytes, mini.dirty()).unwrap();
                 right = Some(bytes);
             }
             Err(error) => panic!("unexpected merge error: {error}"),
         }
-        if let Some(block) = leaf.mini.take() {
-            self.buffer.free(block);
-        }
+        self.buffer.free(block);
         if let Some(base) = right {
             let id = leaf_id(&mut self.next_id);
             self.leaves.insert(index + 1, Leaf::from_bytes(id, base));
@@ -229,14 +227,15 @@ impl Model {
             .leaves
             .iter()
             .flat_map(|leaf| {
-                let view = LeafRef {
-                    base: leaf.base(),
-                    mini: leaf.mini.as_ref().map(MiniPage::from_block),
-                };
-                view.range(start, end)
-                    .unwrap()
-                    .map(|record| (record.key.to_vec(), record.state.value().unwrap().to_vec()))
-                    .collect::<Vec<_>>()
+                scan(
+                    leaf.base(),
+                    leaf.mini.as_ref().map(MiniPage::from_block),
+                    start,
+                    end,
+                )
+                .unwrap()
+                .map(|(key, value)| (key.to_vec(), value.to_vec()))
+                .collect::<Vec<_>>()
             })
             .collect();
         let expected: Vec<_> = self

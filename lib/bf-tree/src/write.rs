@@ -4,7 +4,7 @@ use super::leaf_map::{LeafWrite, Locked, Scratch, with_scratch};
 use super::maintain::has_clean_mini;
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::Kind;
-use bf_tree_mini_page::{LeafMut, MiniPage, WriteOutcome};
+use bf_tree_mini_page::{MiniPage, WriteOutcome};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError, RecordKind, RecordState};
 
@@ -233,11 +233,7 @@ impl Tree {
         let result = (|| {
             let base = self.leaves.load_base(leaf, &mut scratch.page[..n])?;
             let mini = MiniPage::from_block(&mini_block);
-            let mut merge = LeafMut {
-                base,
-                mini: Some(mini),
-            };
-            match merge.merge_in_place() {
+            match base.merge_batch_in_place(mini.dirty()) {
                 Ok(()) => {
                     self.leaves
                         .write_through(&mut [(leaf.id(), &mut scratch.page[..n])])?;
@@ -248,12 +244,7 @@ impl Tree {
             }
             let mut separator = Vec::new();
             let split = self.split_leaf(leaf.id(), scratch, |base, right| {
-                separator = LeafMut {
-                    base,
-                    mini: Some(mini),
-                }
-                .merge_split(right)?
-                .separator;
+                separator = base.merge_batch_split(right, mini.dirty())?.separator;
                 Ok(separator.clone())
             })?;
             Ok(Some((separator, split)))

@@ -163,7 +163,7 @@ impl<'t> Checker<'t> {
             let classes = &self.tree.leaves.classes;
             let valid = Page::validate_bytes(&mut mini).is_ok_and(|mini| {
                 mini.fences().is_none()
-                    && classes.as_slice().contains(&mini.capacity())
+                    && classes.contains(mini.capacity())
                     && mini.iter().all(|record| in_range(record.key))
             });
             if !valid {

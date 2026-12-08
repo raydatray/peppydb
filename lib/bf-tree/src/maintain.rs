@@ -12,7 +12,7 @@
 use super::leaf_map::{LeafWrite, Locked, Residency, Scratch, with_scratch};
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::{Claim, Kind, Victim};
-use bf_tree_mini_page::{MiniPage, WriteOutcome};
+use bf_tree_mini_page::WriteOutcome;
 use bf_tree_node_id::LeafId;
 use bf_tree_page::RecordState;
 
@@ -208,7 +208,7 @@ impl Tree {
     fn finish_deferred(&self, id: LeafId, version: u32, hint: &Hint) -> Result<(), TreeError> {
         let need = match hint {
             Hint::Promote => self.config.leaf_capacity,
-            Hint::Cache { .. } => self.leaves.classes.as_slice()[0],
+            Hint::Cache { .. } => self.leaves.classes.smallest(),
         };
         let buffer = &self.leaves.circular_buffer;
         while !buffer.has_room(need) {
@@ -283,17 +283,11 @@ impl Tree {
             }
             return;
         }
-        let Some(old) = leaf.take_mini() else {
+        let Some(mut old) = leaf.take_mini() else {
             return;
         };
-        let size = old.as_ref().len();
-        let Some(mut fresh) = buffer.alloc(size, Kind::Mini, leaf.id()) else {
-            leaf.put_mini(Some(old));
-            return;
-        };
-        MiniPage::from_block(&old).copy_into(fresh.as_mut(), true);
-        leaf.put_mini(Some(fresh));
-        buffer.free(old);
+        bf_tree_mini_page::relocate(&mut old, buffer, leaf.id());
+        leaf.put_mini(Some(old));
     }
 }
 
@@ -301,7 +295,7 @@ impl Tree {
 /// that only repeats the base page, so freeing it loses nothing.
 pub(super) fn has_clean_mini(leaf: &impl Locked) -> bool {
     match leaf.residency() {
-        Residency::Mini(mini) => mini.dirty().next().is_none(),
+        Residency::Mini(mini) => mini.is_clean(),
         Residency::Full(_) | Residency::Base => false,
     }
 }
