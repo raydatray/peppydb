@@ -2,8 +2,6 @@ use std::cell::RefCell;
 
 use super::{TreeConfig, TreeError};
 use bf_tree_circular_buffer::{Block, CircularBuffer, Victim};
-#[cfg(test)]
-use bf_tree_mini_page::MiniPageMut;
 use bf_tree_mini_page::{BufferError, MiniPage, SizeClasses, WriteOutcome};
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError};
@@ -681,20 +679,27 @@ impl LeafMap {
                     .sum();
                 let class = self
                     .classes
-                    .smallest_for(bytes)
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .find(|&c| c - 32 >= bytes)
                     .ok_or(TreeError::Page(PageError::RecordTooLarge))?;
                 let mut block = self
                     .circular_buffer
                     .alloc(class, bf_tree_circular_buffer::Kind::Mini, id)
                     .ok_or(TreeError::InvalidConfig("circular buffer full"))?;
-                MiniPageMut::init(block.as_mut());
+                Page::init(block.as_mut()).expect("size classes are legal capacities");
                 block
             }
         };
-        let mut mini = MiniPageMut::from_block(&mut block);
-        let applied = records
-            .iter()
-            .try_for_each(|(key, state)| mini.apply(key, *state).map(drop));
+        let page = Page::from_bytes_mut(block.as_mut());
+        let applied = records.iter().try_for_each(|(key, state)| {
+            let incoming_dirty = state.kind().is_dirty();
+            page.upsert_if(key, *state, |existing| {
+                incoming_dirty || !existing.is_dirty()
+            })
+            .map(drop)
+        });
         leaf.put_mini(Some(block));
         Ok(applied?)
     }

@@ -3,7 +3,6 @@ use std::ops::ControlFlow;
 
 use super::leaf_map::{Locked, Residency, with_scratch};
 use super::{Tree, TreeError};
-use bf_tree_mini_page::LeafRef;
 use bf_tree_page::Fence;
 
 /// One leaf's live records in range, copied, and where the scan continues.
@@ -54,16 +53,11 @@ impl Tree {
             let noted = self.note(&leaf).with_hint(self.scan_hint(&leaf));
             let next = with_scratch(|scratch| -> Result<_, TreeError> {
                 let page = self.base_of(&leaf, &mut scratch.page[..n])?;
-                let view = LeafRef {
-                    base: page,
-                    mini: mini_of(&leaf),
-                };
-                for record in view.range(Some(&cursor), end)? {
-                    let Some(value) = record.state.value() else {
-                        continue;
-                    };
+                for (record_key, value) in
+                    bf_tree_mini_page::scan(page, mini_of(&leaf), Some(&cursor), end)?
+                {
                     key.clear();
-                    key.extend(record.key.bytes());
+                    key.extend(record_key.bytes());
                     if visit(&key, value).is_break() {
                         return Ok(None);
                     }
@@ -91,16 +85,8 @@ impl Tree {
         let noted = self.note(&leaf).with_hint(self.scan_hint(&leaf));
         let result = with_scratch(|scratch| {
             let page = self.base_of(&leaf, &mut scratch.page[..n])?;
-            let view = LeafRef {
-                base: page,
-                mini: mini_of(&leaf),
-            };
-            let records = view
-                .range(Some(cursor), end)?
-                .filter_map(|record| {
-                    let value = record.state.value()?;
-                    Some((record.key.to_vec(), value.to_vec()))
-                })
+            let records = bf_tree_mini_page::scan(page, mini_of(&leaf), Some(cursor), end)?
+                .map(|(key, value)| (key.to_vec(), value.to_vec()))
                 .collect();
             let next = next_leaf(page.fences().expect("tree leaves are fenced").upper, end);
 
