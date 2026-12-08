@@ -1,6 +1,6 @@
 # 0040: Simplify `bf-tree-mini-page` API, single-jump growth, and layout
 
-**Status:** Agreed
+**Status:** Complete
 
 **Design references:** [Mini-pages](../design/bf-tree-mini-page.md),
 [Shared BF-Tree pages](../design/bf-tree-pages.md),
@@ -298,8 +298,9 @@ overwritten key's old payload and ensures `grown_mini` has zero dead holes—so
 
 - **Purpose:** Eliminate the 6-argument `buffer()` / `BufferError` /
   `take_mini`+`put_mini` bounce, make `bf-tree-mini-page` depend only on
-  `bf-tree-page` + `thiserror`, keep symmetric `MiniPage` / `MiniPageMut` views,
-  and perform single-jump atomic growth on `LeafMap`.
+  `bf-tree-page` + `thiserror`, keep symmetric `MiniPage` / `MiniPageMut` views
+  (`MiniPage::copy_if`, `MiniPage::record_bytes`, `MiniPageMut::apply`,
+  `MiniPageMut::compact`), and perform single-jump atomic growth on `LeafMap`.
 - **Core changes:**
   - Move single-jump `buffer()` and `relocate_mini()` onto `LeafMap` directly
     over `CachedBlock::Mini(block)`.
@@ -338,12 +339,18 @@ None. Stacked directly on `bf-tree-page-v2`.
 ## Progress
 
 - [x] Agree on the design and commit stack with the user.
-- [x] `[1/4][bf-tree-mini-page-v2][plan]`
-- [ ] `[2/4][bf-tree-mini-page-v2][api]`
-- [ ] `[3/4][bf-tree-mini-page-v2][write]`
-- [ ] `[4/4][bf-tree-mini-page-v2][docs]`
-- [ ] Complete verification and update `docs/design/bf-tree-mini-page.md`.
+- [x] `[1/4][bf-tree-mini-page-v2][plan] draft mini-page v2 simplification plan`
+- [x] `[2/4][bf-tree-mini-page-v2][api] simplify and consolidate bf-tree-mini-page into lib.rs`
+- [x] `[3/4][bf-tree-mini-page-v2][write] move single-jump buffer and relocate onto LeafMap`
+- [x] `[4/4][bf-tree-mini-page-v2][docs] refresh mini-page design doc and finalize plan`
+- [x] Complete verification and update `docs/design/bf-tree-mini-page.md`.
 
 ## Discoveries and plan changes
 
-*(To be updated during implementation.)*
+- **Verification outcomes:**
+  - `tools/fmt.sh`: clean
+  - `tools/clippy.sh`: 43 targets clean (`bf-tree-mini-page` remains `0 unsafe`)
+  - `tools/autocargo --check`: 20 files up to date
+  - `tools/buck2 uquery` affected targets (`bf-tree-mini-page`, `bf-tree`,
+    `engine`, `server-raft`, `server`, `lincheck`): all pass (9/9 + 1 doctest
+    in `bf-tree-mini-page`, 182/182 in `bf-tree`)

@@ -2,15 +2,16 @@
 
 A BF-Tree leaf is a durable **base page** plus at most one in-memory
 **mini-page** (BF-Tree paper, §§3.1, 5). The mini-page buffers writes and
-caches records for that leaf. The crate `bf-tree-mini-page` implements one
-leaf's overlay without the tree: size classes, the `MiniPage` view,
-reference bits, the write loop, and the leaf views that read and merge base
-plus mini-page. [Plan 0011](../plans/0011-bf-tree-mini-page.md) built it;
-[plan 0013](../plans/0013-bf-tree-mini-tree.md) puts it into the tree.
+caches records for that leaf. The crate `bf-tree-mini-page` provides the pure
+page-overlay primitives (`SizeClasses`, `MiniPage`, `MiniPageMut`, `scan`) on
+top of `bf-tree-page` alone, while `LeafMap` in `bf-tree` owns the
+`CircularBuffer` block lifecycle (`buffer` and `relocate_mini`).
 
 ```text
 inner nodes  -->  LeafId  -->  logical leaf = base page + (0 or 1) mini-page
 ```
+
+![Mini-page overlay over durable base page](assets/mini-page-overlay.excalidraw.svg)
 
 ## Roles and records
 
@@ -30,17 +31,20 @@ Both roles use the [shared page format](bf-tree-pages.md).
 
 - **Clean records repeat the base page.** A mini-page is discarded at every
   merge, so a `Cache` or `Phantom` record always agrees with the base page.
-  A merge therefore applies only dirty records.
+  A merge therefore applies only `MiniPage::dirty()` (`Insert` and `Delete`),
+  and `MiniPage::is_clean()` identifies mini-pages that can be freed with zero
+  disk I/O.
 - **A base page never stores a tombstone.** A merge applies a `Delete` by
   removing the base key; a `Delete` for a key the base lacks is a no-op.
-- **Reads go mini-page first.** `lookup_marking` answers `Found` (`Insert`
-  or `Cache`), `Absent` (`Delete` or `Phantom`), or `Miss`; on `Miss` the
-  base page decides, because a mini-page may hold only part of the leaf.
-  Scans always read the base page too.
+- **Reads go mini-page first.** `MiniPage::lookup_marking` answers `Found`
+  (`Insert` or `Cache`), `Absent` (`Delete` or `Phantom`), or `Miss`; on `Miss`
+  the base page decides, because a mini-page may hold only part of the leaf.
+  `scan(base, mini, start, end)` always reads both and yields live
+  `(KeyRef, &[u8])` pairs in key order.
 
-## Writes
+## Writes and single-jump growth
 
-`MiniPage::apply` inserts or replaces one record:
+Applying a record follows this precedence table:
 
 | Incoming | Nothing buffered | Dirty buffered | Clean buffered |
 | --- | --- | --- | --- |
@@ -50,37 +54,47 @@ Both roles use the [shared page format](bf-tree-pages.md).
 
 A `Delete` of an unbuffered key leaves a tombstone, because the base page may
 hold the key. A clean record never replaces a dirty one, which is newer than
-the base page. `apply` never compacts or grows; errors leave the page
-unchanged.
+the base page.
 
-`buffer` is the write loop around it:
+`LeafMap::buffer()` owns creation, compaction, cold-clean eviction, and growth:
 
 ```mermaid
 flowchart TD
-    W[buffer] --> E{slot holds a mini-page?}
-    E -->|no| A["alloc smallest_for(record) from the circular buffer"]
-    E -->|yes| T[apply]
-    A --> T
+    B[LeafMap::buffer] --> V["validate key non-empty & smallest_for(record)"]
+    V --> E{leaf has Mini block?}
+    E -->|no| A["alloc first_class, MiniPageMut::init, apply -> Buffered"]
+    E -->|yes| T["mini.apply in place"]
     T -->|Applied / SkippedDirty| D[Buffered / SkippedDirty]
-    T -->|PageFull and holes| K[compact, retry]
-    T -->|PageFull, no holes, or RecordTooLarge| N{next class?}
-    N -->|yes| G["alloc next class, copy dropping cold clean records, free old block, retry"]
-    N -->|no| NM[NeedsMerge]
+    T -->|PageFull and holes| K["mini.compact, retry apply once -> Buffered"]
+    K -->|still PageFull| G
+    T -->|PageFull, no holes, or RecordTooLarge| G["clean over dirty key? -> SkippedDirty"]
+    G -->|no| N{"next = classes.next(cap)?"}
+    N -->|None: at M| NM[NeedsMerge: block unchanged]
+    N -->|Some next| S["sum kept_other + record -> needed"]
+    S -->|None: exceeds M| NM
+    S -->|Some needed| J["alloc max(next, needed), copy_if (!= key) + apply, replace & free old"]
+    J -->|alloc None| F[Ok None: buffer full, block unchanged]
+    J -->|ok| D
 ```
 
-- **Growth is where the cache forgets.** Copying into the next class drops
+- **Growth is where the cache forgets.** Copying into a larger class drops
   `Cache` and `Phantom` records whose reference bit is clear (upstream
-  `copy_initialize_to`). Dirty records are always kept.
-- **Nothing changes on failure.** A full circular buffer returns
-  `BufferError::Full`: the first allocation leaves the slot empty, and a
-  failed growth keeps the old mini-page. `NeedsMerge` is returned only at
-  the largest class and changes nothing. Invalid records fail before any
-  allocation.
-- **Blocks come from the circular buffer.** A mini-page lives in a
-  [circular buffer](bf-tree-circular-buffer.md) block, owned by its leaf. The
-  crate depends on `bf-tree-circular-buffer` directly; the buffer treats
-  blocks as bytes, and `MiniPage` views them in place through `zerocopy`, so
-  this crate has no `unsafe` code.
+  `copy_initialize_to`). Dirty records and referenced clean records are always
+  kept, and the overwritten entry for `key` (if present) is excluded during
+  `copy_if` so the grown page has zero dead holes.
+- **At most one allocation per call.** `LeafMap::buffer()` computes the exact
+  post-eviction byte usage `kept_other + record` before allocating and jumps
+  straight to `max(next, smallest_for(kept_other + record))`.
+- **Nothing changes on failure.** Full circular buffer (`Ok(None)`),
+  `WriteOutcome::NeedsMerge`, `WriteOutcome::SkippedDirty`, and invalid-record
+  errors (`EmptyKey`, `RecordTooLarge`) all leave the leaf's block unchanged.
+- **Second-chance relocation.** `LeafMap::relocate_mini(leaf)` copies a
+  mini-page into a fresh same-size block at the tail of the
+  [circular buffer](bf-tree-circular-buffer.md), dropping unreferenced clean
+  records and clearing reference bits. If the buffer has no room, the existing
+  block stays intact.
+- **Zero `unsafe`.** `bf-tree-mini-page` depends only on `bf-tree-page` and
+  `thiserror`, with zero `unsafe` code.
 
 ## Size classes and the admission rule
 
@@ -113,16 +127,7 @@ Each slot's clock reference bit lives directly in bit 15 of the 8-byte `Slot`
 `fetch_or(0x80)` only if clear, so repeated hits avoid dirtying the cache line
 and concurrent readers under the leaf's shared lock commute safely. Inserting
 or compacting slots moves each bit automatically with its slot; copying into a
-fresh mini-page starts with clear bits.
-
-## Leaf views
-
-- `LeafRef { base, mini }::range` merges both in key order; the mini-page
-  wins an equal key, and `Delete` or `Phantom` hide their keys.
-- `LeafMut { base, mini }` merges the mini-page's dirty records into the
-  base page: `merge_in_place` rewrites in place or returns `PageFull`
-  unchanged, and the caller then allocates a right leaf and calls
-  `merge_split`. The merge borrows the mini-page and never frees it.
+fresh mini-page (growth or `relocate`) starts with clear bits.
 
 ## In the tree
 
@@ -154,140 +159,75 @@ pub(super) enum Residency<'e> {
 }
 ```
 
-- `CachedBlock` packs into `LeafEntry` with no extra heap allocation (`RefBits`
-  lives inside slot bit 15), keeping `RwLock<LeafEntry>` within 64 bytes and
-  making invalid residency combinations unrepresentable.
-- `residency()` views the block in place via `Block::as_atomic_bytes()`.
-- `LeafWrite::take_mini` and `put_mini` move the `Block` directly without
-  copying bytes, bumping `version` on every block change.
+- `CachedBlock` packs into `LeafEntry` with no extra heap allocation, keeping
+  `RwLock<LeafEntry>` within 64 bytes and making invalid residency combinations
+  unrepresentable.
+- `residency()` views the block in place via `MiniPage::from_atomic` or
+  `Page::from_atomic(block.as_atomic_bytes())`.
+- `LeafMap::buffer` and `LeafMap::relocate_mini` operate directly on
+  `CachedBlock::Mini(block)`, bumping `version` on every write or block change.
 
-### Allocation sites
-
-`LeafMap::buffer` creates and grows mini-pages. It runs under the leaf's X
-lock. It takes the leaf's `Mini` out of the entry, calls this crate's
-`buffer` with the map's circular buffer, the leaf's ID (the block's owner
-and the mini-page's backing leaf), and the map's `SizeClasses`, and puts
-the result back. It never reads the base page. On `BufferError::Full` it
-returns `Ok(None)`, and nothing changed. `BufferError::Page` becomes
-`TreeError::Page`.
-
-Since [plan 0014](../plans/0014-bf-tree-eviction.md), `Tree::relocate` is
-the second allocation site. Under the leaf's X lock, it copies a mini-page
-whose block has aged into the second-chance region into a fresh block of
-the same size with `Mini::copy_into(fresh, true)`, then frees the old
-block. If the allocation fails, it keeps the old block; it never evicts.
-See [eviction and second chance](bf-tree-circular-buffer.md#eviction-and-second-chance).
-
-### Writes
+### Writes, merges, and relocation
 
 `put` and `remove` are blind: they buffer `Insert(value)` or `Delete`
-without reading the base page. A `Delete` of a key that the base page does
-not hold becomes a tombstone, and the merge drops it.
+without reading the base page.
 
 ```mermaid
 flowchart TD
     A["route, X-lock leaf, validate route"] --> B["LeafMap::buffer"]
-    B -->|"Buffered or SkippedDirty"| Z[done]
+    B -->|"Buffered or SkippedDirty"| Z[relocate if aging, done]
     B -->|"None: buffer full"| P["drop every guard, make_room, route again"]
     P --> A
-    B -->|NeedsMerge| C["merge_leaf: take the mini-page, load base into scratch"]
-    C --> D{merge_fits}
-    D -->|yes| E["merge_in_place, write_through leaf"]
-    D -->|no| F["split_leaf: fresh X-locked right leaf, merge_split, write_through right then left, install"]
-    E --> G["free the block"]
+    B -->|NeedsMerge| C["merge_leaf: take mini-page, load base into scratch"]
+    C --> D["base.merge_batch_in_place(mini.dirty())"]
+    D -->|Ok| E["write_through leaf"]
+    D -->|PageFull| F["split_leaf: fresh X-locked right leaf, base.merge_batch_split, write_through both, install"]
+    E --> G["free mini-page block"]
     F --> G
-    G --> H["LeafMap::buffer into the half that owns the key"]
-    H -->|Buffered| Z
+    G --> H["place record into owning half under held locks"]
+    H --> Z
 ```
 
-- **Merge.** `Tree::merge_leaf` runs under X on the reachable leaf. A
-  mini-page with no dirty record only repeats the base page, so its block
-  is freed without reading or writing the base page. Otherwise it
-  takes the mini-page out of the entry, loads the base page, and merges with
-  `LeafMut`: in place when `merge_fits`, otherwise through the tree's
-  `split_leaf`. It writes the result through, installs the separator after a
-  split, and only then frees the block. On any error it puts the mini-page
-  back into the entry, so no buffered record is lost. It returns the
-  separator and the right half, still X-locked, after a split.
-- **Placement under the held locks.** After the merge, both halves are
-  still X-locked. The pending record goes to the right half if
-  `key >= separator`, otherwise to the original leaf. There is no second
-  route and no retry. Neither half has a mini-page now, so `buffer`
-  allocates a fresh one at the smallest fitting class. With
-  `write_load_full_page` (plan 0015), the merged left half may instead be
-  kept as a full page, and a record for it is written into that page
-  directly ([write-load promotion](bf-tree-caching.md#write-load-promotion)). The ladder check
-  `32 + 8 + K + V <= M` guarantees that it takes the record; any other
-  outcome is a bug (`unreachable!`).
-- **Why the record is not folded into the merge.** Folding it in adds one
-  record to the merge content, and the admission derivation then requires
-  `M <= L - 6K - 2V - 32`: 1600 at the defaults instead of 2688. The
-  mini-page would merge almost twice as often.
-- **A full circular buffer.** When `buffer` returns `None`, the write
-  attempt returns `Attempt::NeedRoom` and drops every guard. `write` then
-  calls `make_room`, which evicts the oldest blocks with no leaf lock
-  held, and routes the key again. The first `buffer` call changes nothing.
-  A failure in the placement after a merge leaves the merge done; the
-  retry buffers into whichever half now owns the key. No circular-buffer
-  error reaches the caller. See
-  [the circular buffer design](bf-tree-circular-buffer.md#eviction-and-second-chance).
-- **Relocation after the write.** After a record is buffered, the write
-  calls `Tree::relocate` on the routed leaf under the same X lock. After a
-  merge, that leaf has no block or a fresh one at the tail, so the call
-  does nothing. A write that grew the mini-page has already moved it to the tail,
-  so relocating after buffering avoids a second copy.
+- **Merge.** `Tree::merge_leaf` runs under X on the reachable leaf. If
+  `mini.is_clean()`, the block is freed with no disk I/O. Otherwise it loads
+  the base page, calls `base.merge_batch_in_place(mini.dirty())` (falling back
+  to `base.merge_batch_split(right, mini.dirty())` on `PageFull`), writes the
+  result through, installs any split separator, and frees the mini-page block.
+  On any error it puts the mini-page block back into the entry.
+- **Placement under held locks.** After a merge, both halves remain X-locked;
+  the pending record goes to the right half if `key >= separator`, otherwise to
+  the original leaf. Because the incoming record is not folded into the merge,
+  `M` stays `L - 5K - V - 24` (2688 at defaults) rather than `L - 6K - 2V - 32`
+  (1600).
+- **Relocation.** Under the leaf's X lock, `Tree::relocate` calls
+  `self.leaves.relocate_mini(leaf)` when the block has aged into the
+  second-chance region. If the circular buffer has no room, the old block stays
+  intact; relocation never evicts.
 
-### Reads and scans
+### Reads, scans, and checkpoints
 
-`get_with` consults the mini-page first with `lookup_marking`, which sets
-slot bit 15 (`ref_bit`) atomically via `Page::get_marking` under S. `Found` and `Absent`
-answer without the store. Only `Miss` loads the base page, and such a read
-may leave a `Cache` or `Phantom` record behind
-([caching policy](bf-tree-caching.md#record-and-negative-caching)). Both
-scan forms iterate `LeafRef { base, mini }.range` for each leaf under S;
-the base page is the leaf's full page if it has one, and is loaded from
-the store otherwise.
+- `get_with` calls `mini.lookup_marking(key)` under S (`Found` and `Absent`
+  answer without touching the store; `Miss` loads the base page).
+- `scan_with` and `range` call `bf_tree_mini_page::scan(base, mini, start, end)`
+  under S, receiving live `(KeyRef, &[u8])` pairs directly.
+- `Tree::checkpoint` merges every mini-page and writes back every dirty full
+  page before committing ([persistence](bf-tree-persistence.md#the-checkpoint-protocol)).
+  Dropping a tree discards buffered records and returns all blocks to the
+  circular buffer.
+- `check_invariants` verifies each mini-page is a valid unfenced `Page` with
+  `classes.contains(mini.capacity())` and every key inside the leaf's fences.
 
-### Checkpoint and close
+## Verification
 
-`Tree::checkpoint` (plan 0018, formerly `flush`) reads the applied
-watermark, then walks leaf IDs from 0, reading the leaf count again on
-every step, so it also reaches a leaf that a split creates during the
-pass. It X-locks each live leaf by ID, calls `merge_leaf` if the leaf has a
-mini-page or writes back its full page if that page is dirty, and releases
-the leaf. It then syncs the store and commits. Every write that returned
-before `checkpoint` was called is in the commit. A record buffered into a
-leaf that the pass already visited may stay buffered
-([persistence](bf-tree-persistence.md#the-checkpoint-protocol)).
-
-Buffered records exist only in memory. Dropping a tree, or `into_store`,
-discards them and returns their blocks to the circular buffer, so the buffer
-never sees outstanding blocks at its own drop. Call `checkpoint` first to
-keep the records.
-
-### Diagnostics and checks
-
-`Tree::buffered_leaves()` counts leaves with a mini-page; it takes each S
-lock in turn. `Tree::circular_buffer_used()` returns the circular buffer's used
-bytes, which include dead blocks that the head has not passed.
-`check_invariants` requires each mini-page to be a valid, unfenced page
-whose backing leaf is this leaf, whose capacity is a ladder class, and
-whose keys lie within the leaf's fences. A violation is
-`InvariantError::BadMiniPage`.
-
-## Tests
-
-The leaf-set model drives a set of leaves (fenced base pages plus
-mini-pages in one shared circular buffer) with random writes, deletes, cache
-fills, marking lookups, range scans, and forced merges against a `BTreeMap`,
-in three configurations including empty and maximum values. It checks that
-base pages are valid, fenced, without a backing leaf, hold only `Insert`
-records, and tile the key space; that mini-pages are valid, unfenced, name
-their leaf, and have a class capacity; that buffered keys lie inside their
-leaf; that a buffered write never changes base bytes; and that clean records
-repeat the oracle. A boundary test fills a base page and a largest-class
-mini-page with maximum records in every configuration and confirms the
-merge splits without `CannotSplit`.
+- **Page-overlay & admission tests (`bf-tree-mini-page/src/tests/mod.rs`):**
+  Verifies `SizeClasses::derive` and the admission rule at full base + full
+  `M`-class mini-page across 4 configurations, the full `MiniPageMut::apply`
+  record-state precedence table, `MiniPage::lookup_marking`, `MiniPage::copy_if`
+  reference-bit clearing, `scan` range merging, and `dirty()`-only merges.
+- **Growth, relocation, & tree model (`bf-tree/src/tests/{overlay,model,second_chance}.rs`):**
+  Verifies single-jump multi-class growth, `NeedsMerge` and `SkippedDirty`
+  without allocation, second-chance relocation, and randomized tree workloads
+  against a `BTreeMap` oracle across all caching policies and buffer sizes.
 
 ## Sources
 
@@ -296,7 +236,7 @@ merge splits without `CannotSplit`.
 - Upstream at `f442e6172bf7e5483ff320d8e3ac16a70e31bbd6`:
   `src/mini_page_op.rs` (insert, merge), `src/storage.rs`
   (`copy_initialize_to`), `src/tree.rs` (`create_mem_page_size_classes`).
-  peppydb derives `M` from the admission proof instead of a configured
-  record size, keeps reference bits outside the page, never stores
-  tombstones in base pages, and places the pending record after a merge
-  under the held locks instead of restarting the write.
+  peppydb derives `M` from the admission proof instead of a configured record
+  size, never stores tombstones in base pages, jumps directly to the target
+  size class on growth, and places the pending record after a merge under held
+  locks instead of restarting the write.
