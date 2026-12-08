@@ -9,10 +9,9 @@
 //! exclusive lock; reads hold only a shared lock, so they return a hint that
 //! is applied after the lock is released.
 
-use super::leaf_map::{LeafWrite, Locked, Residency, Scratch, with_scratch};
+use super::leaf_map::{LeafWrite, Locked, Residency, Scratch, WriteOutcome, with_scratch};
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::{Claim, Kind, Victim};
-use bf_tree_mini_page::WriteOutcome;
 use bf_tree_node_id::LeafId;
 use bf_tree_page::RecordState;
 
@@ -283,11 +282,7 @@ impl Tree {
             }
             return;
         }
-        let Some(mut old) = leaf.take_mini() else {
-            return;
-        };
-        bf_tree_mini_page::relocate(&mut old, buffer, leaf.id());
-        leaf.put_mini(Some(old));
+        self.leaves.relocate_mini(leaf);
     }
 }
 

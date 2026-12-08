@@ -1,10 +1,10 @@
 use bf_tree_sync::atomic::Ordering;
 
-use super::leaf_map::{LeafWrite, Locked, Scratch, with_scratch};
+use super::leaf_map::{LeafWrite, Locked, Scratch, WriteOutcome, with_scratch};
 use super::maintain::has_clean_mini;
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::Kind;
-use bf_tree_mini_page::{MiniPage, WriteOutcome};
+use bf_tree_mini_page::MiniPage;
 use bf_tree_node_id::LeafId;
 use bf_tree_page::{Page, PageError, RecordKind, RecordState};
 
@@ -232,7 +232,7 @@ impl Tree {
         }
         let result = (|| {
             let base = self.leaves.load_base(leaf, &mut scratch.page[..n])?;
-            let mini = MiniPage::from_block(&mini_block);
+            let mini = MiniPage::from_atomic(mini_block.as_atomic_bytes());
             match base.merge_batch_in_place(mini.dirty()) {
                 Ok(()) => {
                     self.leaves

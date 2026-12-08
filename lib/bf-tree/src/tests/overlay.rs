@@ -161,3 +161,77 @@ fn a_fixture_applies_into_the_mini_page_a_put_created() {
     let all: Vec<_> = tree.iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(all, [(b"b".to_vec(), b"fixture".to_vec())]);
 }
+
+#[test]
+fn buffer_single_jump_growth_and_atomicity() {
+    use super::super::leaf_map::{Locked, Residency, WriteOutcome};
+
+    // Classes: 64, 128, 256, 320 (L = 512, K = 16, V = 32 -> M = 320, payload <= 288).
+    let config = TreeConfig {
+        leaf_capacity: 512,
+        inner_capacity: 512,
+        max_key_len: 16,
+        max_value_len: 32,
+        circular_buffer_bytes: 4096,
+        ..TreeConfig::default()
+    };
+    let store = Box::new(MemStore::new((&config).into()).unwrap());
+    let tree = Tree::create(config, store).unwrap();
+    let cap = |tree: &Tree| -> usize {
+        let leaf = tree.leaves.read(leaf0()).unwrap();
+        match leaf.residency() {
+            Residency::Mini(mini) => mini.page().capacity(),
+            _ => panic!("expected mini-page"),
+        }
+    };
+
+    // Start in 64 B class, then insert a 159 B record: jumps straight to 256 B in 1 alloc.
+    {
+        let mut leaf = tree.leaves.write(leaf0()).unwrap();
+        tree.leaves
+            .buffer(&mut leaf, b"a", RecordState::Insert(&[1; 4]))
+            .unwrap();
+    }
+    assert_eq!(cap(&tree), 64);
+    let allocs_before = tree.leaves.circular_buffer.metrics().allocs;
+    {
+        let mut leaf = tree.leaves.write(leaf0()).unwrap();
+        let outcome = tree
+            .leaves
+            .buffer(&mut leaf, b"b", RecordState::Insert(&[2; 150]))
+            .unwrap();
+        assert_eq!(outcome, Some(WriteOutcome::Buffered));
+    }
+    assert_eq!(cap(&tree), 256);
+    assert_eq!(
+        tree.leaves.circular_buffer.metrics().allocs - allocs_before,
+        1
+    );
+
+    // Clean record over an already-dirty key skips without growing even when large.
+    let allocs_before = tree.leaves.circular_buffer.metrics().allocs;
+    {
+        let mut leaf = tree.leaves.write(leaf0()).unwrap();
+        let outcome = tree
+            .leaves
+            .buffer(&mut leaf, b"a", RecordState::Cache(&[9; 240]))
+            .unwrap();
+        assert_eq!(outcome, Some(WriteOutcome::SkippedDirty));
+    }
+    assert_eq!(cap(&tree), 256);
+    assert_eq!(tree.leaves.circular_buffer.metrics().allocs, allocs_before);
+
+    // Record whose kept_other + record > M - 32 (288) returns NeedsMerge from 256 B
+    // with zero allocations and leaves the mini-page intact.
+    let allocs_before = tree.leaves.circular_buffer.metrics().allocs;
+    {
+        let mut leaf = tree.leaves.write(leaf0()).unwrap();
+        let outcome = tree
+            .leaves
+            .buffer(&mut leaf, b"c", RecordState::Insert(&[3; 150]))
+            .unwrap();
+        assert_eq!(outcome, Some(WriteOutcome::NeedsMerge));
+    }
+    assert_eq!(cap(&tree), 256);
+    assert_eq!(tree.leaves.circular_buffer.metrics().allocs, allocs_before);
+}
