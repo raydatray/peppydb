@@ -169,21 +169,31 @@ binary with a filter:
 For Linux runs, `O_DIRECT` tests, `iptables` partitions, and contended
 benchmarks, run directly on Linux (for example WSL2 or CI).
 
-Before completing work that changes code or `BUCK` files, run:
+Before completing work that changes code or `BUCK` files, run formatting,
+clippy, and the Buck2 test targets affected by your changes (`uquery` over
+`rdeps` of the changed files or packages, matching CI):
 
 ```sh
 tools/fmt.sh
 tools/clippy.sh
-tools/buck2 test //bin/... //lib/... //proto/...
-tools/autocargo --check
-tools/gobuckify-remote --check
-tools/gen-proto --check
-cargo test --workspace --locked
-go vet ./... && go test ./...
+tools/buck2 uquery 'kind("rust_library|rust_test|go_test|peppy_tla_test", rdeps(//bin/... + //lib/... + //proto/..., owner("<changed-file>") + ...))' \
+  | xargs tools/buck2 test
 ```
 
+(If build configuration under `build/`, `third-party/`, or `tools/` changed,
+run `tools/buck2 test //bin/... //lib/... //proto/...` instead.)
+
+Only run the generated-file checks when their inputs changed:
+
+- `BUCK` files or `third-party/rust/Cargo.toml`: `tools/autocargo --check`
+- `go.mod` / `go.sum`: `tools/gobuckify-remote --check`
+- `proto/**/*.proto`: `tools/gen-proto --check`
+
+Do not run `cargo test` or `go test` locally; Buck2 is the source of truth
+and CI runs the secondary Cargo/Go checks.
+
 For each crate allowed to contain `unsafe` code (the `tools/check-unsafe`
-allowlist), also run its tests under Miri:
+allowlist) that was touched by the change, also run its tests under Miri:
 
 ```sh
 tools/buck2 test @build/mode/miri '//lib/<crate>:<crate>-unittest[miri]'
