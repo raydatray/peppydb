@@ -1,10 +1,10 @@
 use std::cell::RefCell;
 
 use super::{TreeConfig, TreeError};
-use bf_tree_circular_buffer::{Block, CircularBuffer, Victim};
-use bf_tree_mini_page::{BufferError, MiniPage, SizeClasses, WriteOutcome};
+use bf_tree_circular_buffer::{Block, CircularBuffer, Kind, Victim};
+use bf_tree_mini_page::{Apply, MiniPage, MiniPageMut, SizeClasses};
 use bf_tree_node_id::LeafId;
-use bf_tree_page::{Page, PageError};
+use bf_tree_page::{Page, PageError, RecordState};
 use bf_tree_store::{PageNumber, PageStore};
 use bf_tree_sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use bf_tree_sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Table};
@@ -95,6 +95,18 @@ pub(super) struct LeafEntry {
     version: u32,
 }
 
+/// Outcome of [`LeafMap::buffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteOutcome {
+    Buffered,
+    /// Clean record (`Cache` or `Phantom`) was ignored because a dirty record
+    /// already exists for the same key.
+    SkippedDirty,
+    /// No size class can hold the kept records together with the incoming
+    /// record; the leaf's mini-page is unchanged and must merge first.
+    NeedsMerge,
+}
+
 /// What a leaf holds in memory besides its base page in the store.
 pub(super) enum Residency<'e> {
     Base,
@@ -107,7 +119,9 @@ pub(super) enum Residency<'e> {
 impl LeafEntry {
     fn residency(&self) -> Residency<'_> {
         match &self.cached {
-            CachedBlock::Mini(block) => Residency::Mini(MiniPage::from_block(block)),
+            CachedBlock::Mini(block) => {
+                Residency::Mini(MiniPage::from_atomic(block.as_atomic_bytes()))
+            }
             CachedBlock::Full { block, .. } => {
                 Residency::Full(Page::from_atomic(block.as_atomic_bytes()))
             }
@@ -321,33 +335,130 @@ impl LeafMap {
         }
     }
 
-    /// Buffer one record in `leaf`'s mini-page, creating or growing it. With
-    /// relocation (`Tree::relocate`), one of the two places that allocate
-    /// mini-page blocks. Never reads the base page.
+    /// Buffer one record in `leaf`'s mini-page, allocating, compacting, or
+    /// growing its block in a single allocation as needed. Never reads the
+    /// base page.
     ///
-    /// `None` if the circular buffer had no room; nothing changed then, and
-    /// the caller must release its locks and make room.
+    /// Returns `Ok(None)` if the circular buffer had no room; nothing changed
+    /// then, and the caller must release its locks and make room.
     pub(super) fn buffer(
         &self,
         leaf: &mut LeafWrite<'_>,
         key: &[u8],
-        state: bf_tree_page::RecordState<'_>,
+        state: RecordState<'_>,
     ) -> Result<Option<WriteOutcome>, TreeError> {
-        let mut slot = leaf.take_mini();
-        let result = bf_tree_mini_page::buffer(
-            &mut slot,
-            &self.circular_buffer,
-            leaf.id,
-            &self.classes,
-            key,
-            state,
-        );
-        leaf.put_mini(slot);
-        match result {
-            Ok(outcome) => Ok(Some(outcome)),
-            Err(BufferError::Full) => Ok(None),
-            Err(BufferError::Page(error)) => Err(error.into()),
+        if key.is_empty() {
+            return Err(PageError::EmptyKey.into());
         }
+        let record = MiniPage::record_bytes(key, state);
+        let first_class = self
+            .classes
+            .smallest_for(record)
+            .ok_or(PageError::RecordTooLarge)?;
+
+        let CachedBlock::Mini(block) = &mut leaf.entry.cached else {
+            debug_assert!(matches!(leaf.entry.cached, CachedBlock::None));
+            let Some(mut block) = self.circular_buffer.alloc(first_class, Kind::Mini, leaf.id)
+            else {
+                return Ok(None);
+            };
+            MiniPageMut::init(block.as_mut())
+                .apply(key, state)
+                .expect("first_class fits the incoming record");
+            leaf.entry.bump();
+            leaf.entry.cached = CachedBlock::Mini(block);
+            return Ok(Some(WriteOutcome::Buffered));
+        };
+
+        let mut mini = MiniPageMut::from_bytes(block.as_mut());
+        let to_outcome = |applied| match applied {
+            Apply::Applied => WriteOutcome::Buffered,
+            Apply::SkippedDirty => WriteOutcome::SkippedDirty,
+        };
+        match mini.apply(key, state) {
+            Ok(applied) => {
+                leaf.entry.bump();
+                return Ok(Some(to_outcome(applied)));
+            }
+            Err(PageError::PageFull) if mini.compact() > 0 => {
+                if let Ok(applied) = mini.apply(key, state) {
+                    leaf.entry.bump();
+                    return Ok(Some(to_outcome(applied)));
+                }
+            }
+            Err(PageError::PageFull | PageError::RecordTooLarge) => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        // `Page::upsert_if` rejects `RecordTooLarge` before running its predicate,
+        // so check clean-over-dirty here to avoid growing just to return `SkippedDirty`.
+        if !state.kind().is_dirty()
+            && mini
+                .page()
+                .get(key)
+                .is_some_and(|existing| existing.state.kind().is_dirty())
+        {
+            return Ok(Some(WriteOutcome::SkippedDirty));
+        }
+
+        let Some(next) = self.classes.next(mini.page().capacity()) else {
+            return Ok(Some(WriteOutcome::NeedsMerge));
+        };
+        // Exclude any existing entry for `key` from both the budget and `copy_if`:
+        // replacing `key` with a larger value during growth otherwise leaves a dead
+        // payload hole that could overflow a tightly-sized target class.
+        let kept_other: usize = mini
+            .page()
+            .iter_marked()
+            .filter(|&(existing, marked)| {
+                (existing.state.kind().is_dirty() || marked) && existing.key.suffix() != key
+            })
+            .map(|(existing, _)| MiniPage::record_bytes(existing.key.suffix(), existing.state))
+            .sum();
+        let Some(needed) = self.classes.smallest_for(kept_other + record) else {
+            return Ok(Some(WriteOutcome::NeedsMerge));
+        };
+
+        // Always climb at least one class (`needed.max(next)`) to bound growth
+        // relocations to `O(log M)`, and allocate before replacing the block so
+        // a full buffer leaves the existing mini-page intact.
+        let Some(mut grown) = self
+            .circular_buffer
+            .alloc(needed.max(next), Kind::Mini, leaf.id)
+        else {
+            return Ok(None);
+        };
+        let mut grown_mini = mini.as_ref().copy_if(grown.as_mut(), |existing, marked| {
+            (existing.state.kind().is_dirty() || marked) && existing.key.suffix() != key
+        });
+        grown_mini
+            .apply(key, state)
+            .expect("target class fits kept records plus incoming record");
+        let old = std::mem::replace(block, grown);
+        leaf.entry.bump();
+        self.circular_buffer.free(old);
+        Ok(Some(WriteOutcome::Buffered))
+    }
+
+    /// Copy `leaf`'s mini-page into a fresh same-size block at the tail of the
+    /// circular buffer, dropping unreferenced clean records and clearing clock
+    /// reference bits. Best effort: leaves the block unchanged if full.
+    pub(super) fn relocate_mini(&self, leaf: &mut LeafWrite<'_>) {
+        let CachedBlock::Mini(block) = &mut leaf.entry.cached else {
+            return;
+        };
+        let Some(mut fresh) = self
+            .circular_buffer
+            .alloc(block.as_ref().len(), Kind::Mini, leaf.id)
+        else {
+            return;
+        };
+        MiniPage::from_atomic(block.as_atomic_bytes()).copy_if(fresh.as_mut(), |record, marked| {
+            record.state.kind().is_dirty() || marked
+        });
+        let old = std::mem::replace(block, fresh);
+        leaf.entry.bump();
+        self.circular_buffer.free(old);
     }
 
     /// Write a dirty full page back to the store and mark it clean. Nothing
@@ -679,27 +790,20 @@ impl LeafMap {
                     .sum();
                 let class = self
                     .classes
-                    .as_slice()
-                    .iter()
-                    .copied()
-                    .find(|&c| c - 32 >= bytes)
+                    .smallest_for(bytes)
                     .ok_or(TreeError::Page(PageError::RecordTooLarge))?;
                 let mut block = self
                     .circular_buffer
-                    .alloc(class, bf_tree_circular_buffer::Kind::Mini, id)
+                    .alloc(class, Kind::Mini, id)
                     .ok_or(TreeError::InvalidConfig("circular buffer full"))?;
-                Page::init(block.as_mut()).expect("size classes are legal capacities");
+                MiniPageMut::init(block.as_mut());
                 block
             }
         };
-        let page = Page::from_bytes_mut(block.as_mut());
-        let applied = records.iter().try_for_each(|(key, state)| {
-            let incoming_dirty = state.kind().is_dirty();
-            page.upsert_if(key, *state, |existing| {
-                incoming_dirty || !existing.is_dirty()
-            })
-            .map(drop)
-        });
+        let mut mini = MiniPageMut::from_bytes(block.as_mut());
+        let applied = records
+            .iter()
+            .try_for_each(|(key, state)| mini.apply(key, *state).map(drop));
         leaf.put_mini(Some(block));
         Ok(applied?)
     }

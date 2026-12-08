@@ -219,8 +219,6 @@ dependencies = [
 name = "bf-tree-mini-page"
 version = "0.1.0"
 dependencies = [
- "bf-tree-circular-buffer",
- "bf-tree-node-id",
  "bf-tree-page",
  "thiserror",
 ]
