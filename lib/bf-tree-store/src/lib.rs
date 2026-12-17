@@ -32,6 +32,7 @@
 //! assert_eq!(store.page_count(), 1);
 //! ```
 
+pub mod contract;
 mod file;
 mod mem;
 #[cfg(any(test, feature = "sim"))]
@@ -65,7 +66,7 @@ impl PageNumber {
         self.0
     }
 
-    fn index(self) -> Option<usize> {
+    pub fn index(self) -> Option<usize> {
         usize::try_from(self.0).ok()
     }
 }
@@ -114,12 +115,18 @@ pub enum StoreError {
 /// to one page; the caller must serialize them (the tree does so with the
 /// leaf lock).
 pub trait PageStore: Send + Sync + std::fmt::Debug {
+    /// Immutable store configuration.
+    fn superblock(&self) -> &Superblock;
+
     /// Length of every page in bytes; equal to the superblock's `page_size`.
     fn page_size(&self) -> usize;
 
     /// Number of page numbers ever allocated, live or freed:
     /// `0..page_count()`.
     fn page_count(&self) -> u64;
+
+    /// The last committed state.
+    fn state(&self) -> State;
 
     /// Hand out a page: a freed one if any (its old bytes kept), else a new
     /// zero page at the end.
@@ -130,9 +137,6 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
 
     /// Copy a page into `buf`. A freed page reads as its old bytes.
     fn read(&self, page_number: PageNumber, buf: &mut [u8]) -> Result<(), StoreError>;
-
-    /// Replace a live page's bytes with `buf`.
-    fn write(&self, page_number: PageNumber, buf: &[u8]) -> Result<(), StoreError>;
 
     /// Read `buf.len() / page_size()` consecutive pages starting at
     /// `first`, live or freed. `buf.len()` must be a multiple of the page
@@ -154,13 +158,20 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
             })
     }
 
+    /// Replace a live page's bytes with `buf`.
+    fn write(&self, page_number: PageNumber, buf: &[u8]) -> Result<(), StoreError>;
+
+    /// Replace multiple live pages in order. The default writes one page at a
+    /// time; an asynchronous backend (such as `io_uring`) can submit them in a
+    /// single batch.
+    fn write_batch(&self, pages: &[(PageNumber, &[u8])]) -> Result<(), StoreError> {
+        pages
+            .iter()
+            .try_for_each(|&(page_number, buf)| self.write(page_number, buf))
+    }
+
     /// Make every completed write durable.
     fn sync(&self) -> Result<(), StoreError>;
-
-    fn superblock(&self) -> &Superblock;
-
-    /// The last committed state.
-    fn state(&self) -> State;
 
     /// Durably and atomically replace the committed state. The caller syncs
     /// its page writes first. `state.checkpoint_id` must be one more than
@@ -170,7 +181,7 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
 }
 
 /// Check that `next` succeeds `current`.
-fn check_commit_order(current: &State, next: &State) -> Result<(), StoreError> {
+pub fn check_commit_order(current: &State, next: &State) -> Result<(), StoreError> {
     if current.checkpoint_id.checked_add(1) != Some(next.checkpoint_id) {
         return Err(StoreError::CommitOrder {
             current: current.checkpoint_id,
@@ -181,7 +192,7 @@ fn check_commit_order(current: &State, next: &State) -> Result<(), StoreError> {
 }
 
 /// Check that `buf` is exactly one page long.
-fn check_buffer(page_size: usize, buf: &[u8]) -> Result<(), StoreError> {
+pub fn check_buffer(page_size: usize, buf: &[u8]) -> Result<(), StoreError> {
     if buf.len() != page_size {
         return Err(StoreError::BufferLength {
             expected: page_size,
