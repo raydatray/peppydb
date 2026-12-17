@@ -1,4 +1,4 @@
-load("//build:defs.bzl", "peppy_rust_library")
+load("//build:defs.bzl", "peppy_rust_library", "peppy_tla_test")
 
 peppy_rust_library(
     name = "bf-tree-store",
@@ -28,4 +28,11 @@ peppy_rust_library(
             "visibility": ["//lib/bf-tree:"],
         },
     },
+)
+
+peppy_tla_test(
+    name = "superblock-commit-tla",
+    cfg = "spec/SuperblockCommit.cfg",
+    spec = "spec/SuperblockCommit.tla",
+    tlc_flags = ["-workers", "1", "-deadlock"],
 )
