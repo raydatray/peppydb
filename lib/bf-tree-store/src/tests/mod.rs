@@ -1,7 +1,6 @@
 use super::*;
 
 mod contract;
-mod crc;
 mod direct;
 mod file;
 mod sim;

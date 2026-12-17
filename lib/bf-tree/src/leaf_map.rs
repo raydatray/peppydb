@@ -652,6 +652,7 @@ impl LeafMap {
         let _in_flight = self.gate.read();
         let seq = self.write_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let (first, rest) = pages.split_first_mut().expect("at least one page");
+        let mut allocated = Vec::with_capacity(1 + rest.len());
         for (id, bytes) in rest.iter_mut().chain([first]) {
             debug_assert!(
                 self.entry(*id)?.try_read().is_none(),
@@ -663,12 +664,19 @@ impl LeafMap {
             let page = Page::from_bytes_mut(bytes);
             page.seal(*id, seq)?;
             let page_number = self.store.alloc()?;
-            if let Err(error) = self.store.write(page_number, bytes) {
-                // The bytes may have landed anyway, under a sequence that a
-                // later commit would cover; so no later commit may happen.
-                self.write_failed.store(true, Ordering::Release);
-                return Err(error.into());
-            }
+            allocated.push((*id, page_number, bytes as &[u8]));
+        }
+        let batch: Vec<(PageNumber, &[u8])> = allocated
+            .iter()
+            .map(|&(_, page_number, bytes)| (page_number, bytes))
+            .collect();
+        if let Err(error) = self.store.write_batch(&batch) {
+            // The bytes may have landed anyway, under a sequence that a later
+            // commit would cover; so no later commit may happen.
+            self.write_failed.store(true, Ordering::Release);
+            return Err(error.into());
+        }
+        for (id, page_number, _) in allocated {
             let old = self
                 .pages
                 .get(id.index())
@@ -936,18 +944,37 @@ const MAX_LEAVES: usize = u32::MAX as usize;
 /// The largest legal page; scratch buffers are sliced to the tree's size.
 pub(super) const MAX_PAGE: usize = 4096;
 
+/// 4096-byte-aligned scratch buffer so `O_DIRECT` reads and writes bypass
+/// bounce copies without `unsafe`.
+#[repr(C, align(4096))]
+pub(super) struct AlignedScratch([u8; MAX_PAGE]);
+
+impl std::ops::Deref for AlignedScratch {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AlignedScratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 /// One thread's buffers for loading base pages.
 pub(super) struct Scratch {
-    pub(super) page: Box<[u8; MAX_PAGE]>,
+    pub(super) page: Box<AlignedScratch>,
     /// The right half of a split.
-    pub(super) right: Box<[u8; MAX_PAGE]>,
+    pub(super) right: Box<AlignedScratch>,
 }
 
 impl Scratch {
     fn new() -> Self {
         Self {
-            page: Box::new([0; MAX_PAGE]),
-            right: Box::new([0; MAX_PAGE]),
+            page: Box::new(AlignedScratch([0; MAX_PAGE])),
+            right: Box::new(AlignedScratch([0; MAX_PAGE])),
         }
     }
 }
