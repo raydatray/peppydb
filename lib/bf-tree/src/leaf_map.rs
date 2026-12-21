@@ -471,7 +471,11 @@ impl LeafMap {
         if !*dirty {
             return Ok(());
         }
-        self.write_through(&mut [(id, block.as_mut())])?;
+        let n = block.as_ref().len();
+        with_scratch(|scratch| {
+            scratch.page[..n].copy_from_slice(block.as_ref());
+            self.write_through(&mut [(id, &mut scratch.page[..n])])
+        })?;
         *dirty = false;
         Ok(())
     }
@@ -573,8 +577,11 @@ impl LeafMap {
         if let Some(page_number) = self.page_of(leaf.id) {
             // Free the page only once zeroed: if a step fails, the entry
             // stays live and keeps its page.
-            self.store
-                .write(page_number, &vec![0; self.store.page_size()])?;
+            let n = self.store.page_size();
+            with_scratch(|scratch| {
+                scratch.page[..n].fill(0);
+                self.store.write(page_number, &scratch.page[..n])
+            })?;
             self.store.free(page_number)?;
             self.pages
                 .get(leaf.id.index())
@@ -834,9 +841,11 @@ impl LeafMap {
         if let Residency::Full(page) = leaf.residency() {
             return Ok(Self::copy_page_bytes(page));
         }
-        let mut bytes = vec![0; self.store.page_size()];
-        self.load_base(&leaf, &mut bytes)?;
-        Ok(bytes)
+        let n = self.store.page_size();
+        with_scratch(|scratch| {
+            self.load_base(&leaf, &mut scratch.page[..n])?;
+            Ok(scratch.page[..n].to_vec())
+        })
     }
 
     fn copy_page_bytes(page: &Page) -> Vec<u8> {

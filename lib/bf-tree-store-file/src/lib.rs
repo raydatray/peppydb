@@ -1,7 +1,6 @@
 //! File-backed [`PageStore`] using positioned Unix I/O (`pread`/`pwrite`),
 //! optional Linux `O_DIRECT`, and alternating 4096-byte superblock commits.
 
-use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -9,8 +8,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bf_tree_store::{
-    COPY_BYTES, PAGES_OFFSET, PageNumber, PageStore, State, StoreError, Superblock, check_buffer,
-    check_commit_order,
+    COPY_BYTES, DIRECT_ALIGN, PAGES_OFFSET, PageNumber, PageStore, State, StoreError, Superblock,
+    check_buffer, check_commit_order,
 };
 use bf_tree_sync::{Mutex, Table};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -23,45 +22,26 @@ pub enum Io {
     #[default]
     Cached,
     /// Bypassing the page cache (`O_DIRECT`). Linux only, page size a multiple
-    /// of 4096 bytes. The circular buffer's budget then bounds the memory the
-    /// data occupies, and a circular-buffer miss reaches the device. Durability
-    /// still needs `sync`.
+    /// of 4096 bytes, and callers must pass 4096-byte-aligned buffers (for
+    /// example [`bf_tree_store::AlignedBuf`]). Durability still needs `sync`.
     Direct,
 }
 
-/// Hardware alignment quantum for `O_DIRECT` buffers, offsets, and lengths.
-/// Covers devices with 512-byte and 4096-byte logical blocks.
-const DIRECT_ALIGN: usize = 4096;
-
-/// One 4096-byte-aligned block for `O_DIRECT` transfers and stack-allocated
-/// superblock copies. Alignment is a property of the type, so no `unsafe` is
-/// needed.
+/// One 4096-byte-aligned block for stack-allocated superblock copies.
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C, align(4096))]
 struct AlignedBlock([u8; DIRECT_ALIGN]);
 
 const _: () = assert!(COPY_BYTES == DIRECT_ALIGN);
 
-thread_local! {
-    /// Reused per thread; grows to the largest unaligned transfer made through it.
-    static BOUNCE: RefCell<Vec<AlignedBlock>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Run `f` with an aligned buffer of `len` bytes (a multiple of 4096).
-fn with_bounce<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    debug_assert!(len.is_multiple_of(DIRECT_ALIGN));
-    BOUNCE.with(|bounce| {
-        let mut blocks = bounce.borrow_mut();
-        let count = len / DIRECT_ALIGN;
-        if blocks.len() < count {
-            blocks.resize(count, AlignedBlock([0; DIRECT_ALIGN]));
-        }
-        f(&mut blocks[..count].as_mut_bytes()[..len])
-    })
-}
-
-fn aligned(buf: &[u8]) -> bool {
-    buf.as_ptr().addr().is_multiple_of(DIRECT_ALIGN) && buf.len().is_multiple_of(DIRECT_ALIGN)
+fn check_aligned(io: Io, buf: &[u8]) -> Result<(), StoreError> {
+    if io == Io::Direct
+        && (!buf.as_ptr().addr().is_multiple_of(DIRECT_ALIGN)
+            || !buf.len().is_multiple_of(DIRECT_ALIGN))
+    {
+        return Err(StoreError::DirectIo("buffer is not 4096-byte aligned"));
+    }
+    Ok(())
 }
 
 /// Open `path` for `io`. Direct I/O is Linux only, and requires a page size
@@ -154,7 +134,7 @@ impl FileStore {
         .map_err(|error| io_error("create", error))?;
 
         for copy in 0..2 {
-            write_at(&file, io, copy * COPY_BYTES as u64, block.as_bytes())
+            file.write_all_at(block.as_bytes(), copy * COPY_BYTES as u64)
                 .map_err(|error| io_error("write superblock", error))?;
         }
 
@@ -195,7 +175,7 @@ impl FileStore {
         }
 
         let mut copies = [AlignedBlock([0; DIRECT_ALIGN]); 2];
-        read_at(&file, io, 0, copies.as_mut_bytes())
+        file.read_exact_at(copies.as_mut_bytes(), 0)
             .map_err(|error| io_error("read superblock", error))?;
 
         let (superblock, state) = Superblock::select(copies[0].as_bytes(), copies[1].as_bytes())?;
@@ -306,8 +286,10 @@ impl PageStore for FileStore {
     fn read(&self, page_number: PageNumber, buf: &mut [u8]) -> Result<(), StoreError> {
         let (index, _) = self.page(page_number)?;
         check_buffer(self.superblock.page_size, buf)?;
+        check_aligned(self.io, buf)?;
 
-        read_at(&self.file, self.io, self.offset(index), buf)
+        self.file
+            .read_exact_at(buf, self.offset(index))
             .map_err(|error| io_error("read", error))
     }
 
@@ -319,6 +301,9 @@ impl PageStore for FileStore {
                 actual: buf.len(),
             });
         }
+
+        check_aligned(self.io, buf)?;
+
         let count = (buf.len() / page_size) as u64;
         let end = first
             .raw()
@@ -328,7 +313,9 @@ impl PageStore for FileStore {
             let past = PageNumber::new(self.page_count().max(first.raw())).unwrap_or(first);
             return Err(StoreError::UnknownPage(past));
         }
-        read_at(&self.file, self.io, self.offset(first.raw()), buf)
+
+        self.file
+            .read_exact_at(buf, self.offset(first.raw()))
             .map_err(|error| io_error("read run", error))
     }
 
@@ -336,11 +323,14 @@ impl PageStore for FileStore {
         let (index, freed) = self.page(page_number)?;
 
         check_buffer(self.superblock.page_size, buf)?;
+        check_aligned(self.io, buf)?;
+
         if freed.load(Ordering::Acquire) {
             return Err(StoreError::FreedPage(page_number));
         }
 
-        write_at(&self.file, self.io, self.offset(index), buf)
+        self.file
+            .write_all_at(buf, self.offset(index))
             .map_err(|error| io_error("write", error))
     }
 
@@ -358,13 +348,10 @@ impl PageStore for FileStore {
         self.superblock.encode(state, block.as_mut_bytes())?;
 
         let copy = state.checkpoint_id % 2;
-        write_at(
-            &self.file,
-            self.io,
-            copy * COPY_BYTES as u64,
-            block.as_bytes(),
-        )
-        .map_err(|error| io_error("commit", error))?;
+        self.file
+            .write_all_at(block.as_bytes(), copy * COPY_BYTES as u64)
+            .map_err(|error| io_error("commit", error))?;
+
         self.file
             .sync_data()
             .map_err(|error| io_error("sync", error))?;
@@ -381,27 +368,6 @@ fn io_error(op: &'static str, error: io::Error) -> StoreError {
         kind: error.kind(),
         code: error.raw_os_error(),
     }
-}
-
-fn read_at(file: &File, io: Io, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    if io == Io::Cached || aligned(buf) {
-        return file.read_exact_at(buf, offset);
-    }
-    with_bounce(buf.len(), |bounce| {
-        file.read_exact_at(bounce, offset)?;
-        buf.copy_from_slice(bounce);
-        Ok(())
-    })
-}
-
-fn write_at(file: &File, io: Io, offset: u64, buf: &[u8]) -> io::Result<()> {
-    if io == Io::Cached || aligned(buf) {
-        return file.write_all_at(buf, offset);
-    }
-    with_bounce(buf.len(), |bounce| {
-        bounce.copy_from_slice(buf);
-        file.write_all_at(bounce, offset)
-    })
 }
 
 #[cfg(all(test, target_os = "linux"))]

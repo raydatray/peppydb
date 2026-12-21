@@ -80,10 +80,17 @@ mod linux {
         let error = store.file().read_exact_at(&mut buf[1..], 0).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
         let page_number = store.alloc().unwrap();
-        store.write(page_number, &page_image(PAGE, 0x42)).unwrap();
+        let mut aligned = bf_tree_store::AlignedBuf::zeroed(PAGE);
+        aligned.copy_from_slice(&page_image(PAGE, 0x42));
+        store.write(page_number, &aligned).unwrap();
         let mut odd = vec![0u8; PAGE + 3];
-        store.read(page_number, &mut odd[3..]).unwrap();
-        assert_eq!(&odd[3..], page_image(PAGE, 0x42));
+        assert_eq!(
+            store.read(page_number, &mut odd[3..]),
+            Err(StoreError::DirectIo("buffer is not 4096-byte aligned"))
+        );
+        let mut back = bf_tree_store::AlignedBuf::zeroed(PAGE);
+        store.read(page_number, &mut back).unwrap();
+        assert_eq!(&*back, page_image(PAGE, 0x42));
     }
 
     #[test]
@@ -94,8 +101,10 @@ mod linux {
         let store = FileStore::create_with(&path, superblock(PAGE), Io::Direct).unwrap();
         assert_eq!(store.io(), Io::Direct);
         let pages: Vec<_> = (0..8).map(|_| store.alloc().unwrap()).collect();
+        let mut aligned = bf_tree_store::AlignedBuf::zeroed(PAGE);
         for (fill, &page_number) in (1u8..).zip(&pages) {
-            store.write(page_number, &page_image(PAGE, fill)).unwrap();
+            aligned.copy_from_slice(&page_image(PAGE, fill));
+            store.write(page_number, &aligned).unwrap();
         }
         store.free(pages[3]).unwrap();
         assert_eq!(store.alloc().unwrap(), pages[3], "freed pages are reused");
@@ -114,10 +123,10 @@ mod linux {
                 (store.io(), store.state(), store.page_count()),
                 (io, state, 8)
             );
-            let mut buf = vec![0; PAGE];
+            let mut buf = bf_tree_store::AlignedBuf::zeroed(PAGE);
             for (fill, &page_number) in (1u8..).zip(&pages) {
                 store.read(page_number, &mut buf).unwrap();
-                assert_eq!(buf, page_image(PAGE, fill), "{io:?}");
+                assert_eq!(&*buf, page_image(PAGE, fill), "{io:?}");
             }
         }
     }
