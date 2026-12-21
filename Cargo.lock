@@ -189,6 +189,7 @@ dependencies = [
  "bf-tree-node-id",
  "bf-tree-page",
  "bf-tree-store",
+ "bf-tree-store-mem",
  "bf-tree-store-sim",
  "bf-tree-sync",
  "crc32c",
@@ -249,6 +250,14 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zerocopy",
+]
+
+[[package]]
+name = "bf-tree-store-mem"
+version = "0.1.0"
+dependencies = [
+ "bf-tree-store",
+ "bf-tree-sync",
 ]
 
 [[package]]
