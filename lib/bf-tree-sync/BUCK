@@ -5,6 +5,7 @@ peppy_rust_library(
     visibility = [
         "//lib/bf-tree-circular-buffer:",
         "//lib/bf-tree-store:",
+        "//lib/bf-tree-store-sim:",
         "//lib/bf-tree:",
     ],
 )
