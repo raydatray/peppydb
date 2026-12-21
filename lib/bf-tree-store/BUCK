@@ -12,6 +12,7 @@ peppy_rust_library(
     ],
     test_deps = ["//third-party/rust:tempfile"],
     visibility = [
+        "//lib/bf-tree-store-mem:",
         "//lib/bf-tree-store-sim:",
         "//lib/bf-tree:",
     ],

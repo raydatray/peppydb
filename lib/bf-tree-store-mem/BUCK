@@ -1,0 +1,10 @@
+load("//build:defs.bzl", "peppy_rust_library")
+
+peppy_rust_library(
+    name = "bf-tree-store-mem",
+    deps = [
+        "//lib/bf-tree-store:bf-tree-store",
+        "//lib/bf-tree-sync:bf-tree-sync",
+    ],
+    visibility = ["//lib/bf-tree:"],
+)

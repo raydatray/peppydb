@@ -1,13 +1,6 @@
 use super::*;
 
 #[test]
-fn mem_satisfies_contract() {
-    crate::contract::verify(|| {
-        Box::new(MemStore::new(crate::contract::contract_superblock()).unwrap())
-    });
-}
-
-#[test]
 fn file_satisfies_contract() {
     #[derive(Debug)]
     struct Owned {

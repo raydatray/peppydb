@@ -12,7 +12,7 @@
 //! its bytes until it is reused.
 //!
 //! ```
-//! use bf_tree_store::{MemStore, PageNumber, PageStore, Superblock};
+//! use bf_tree_store::{COPY_BYTES, State, Superblock};
 //!
 //! let superblock = Superblock {
 //!     page_size: 256,
@@ -20,25 +20,17 @@
 //!     max_key_len: 8,
 //!     max_value_len: 16,
 //! };
-//! let store = MemStore::new(superblock).unwrap();
-//! let page_number = store.alloc().unwrap();
-//! assert_eq!(page_number, PageNumber::new(0).unwrap());
-//!
-//! let page = vec![7; 256];
-//! store.write(page_number, &page).unwrap();
-//! let mut back = vec![0; 256];
-//! store.read(page_number, &mut back).unwrap();
-//! assert_eq!(back, page);
-//! assert_eq!(store.page_count(), 1);
+//! let state = State { checkpoint_id: 1, applied_seq: 4, write_seq: 4 };
+//! let mut copy = vec![0; COPY_BYTES];
+//! superblock.encode(&state, &mut copy).unwrap();
+//! assert_eq!(Superblock::decode(&copy).unwrap(), (superblock, state));
 //! ```
 
 pub mod contract;
 mod file;
-mod mem;
 mod superblock;
 
 pub use file::{FileStore, Io};
-pub use mem::MemStore;
 #[cfg(test)]
 use superblock::ENCODED_BYTES;
 

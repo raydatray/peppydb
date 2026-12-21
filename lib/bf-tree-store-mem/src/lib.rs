@@ -1,13 +1,35 @@
+//! In-memory [`PageStore`] backend for `Tree::in_memory` and fast tests.
+//!
+//! ```
+//! use bf_tree_store::{PageNumber, PageStore, Superblock};
+//! use bf_tree_store_mem::MemStore;
+//!
+//! let superblock = Superblock {
+//!     page_size: 256,
+//!     inner_capacity: 256,
+//!     max_key_len: 8,
+//!     max_value_len: 16,
+//! };
+//! let store = MemStore::new(superblock).unwrap();
+//! let page_number = store.alloc().unwrap();
+//! assert_eq!(page_number, PageNumber::new(0).unwrap());
+//!
+//! let page = vec![7; 256];
+//! store.write(page_number, &page).unwrap();
+//! let mut back = vec![0; 256];
+//! store.read(page_number, &mut back).unwrap();
+//! assert_eq!(back, page);
+//! ```
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{
+use bf_tree_store::{
     PageNumber, PageStore, State, StoreError, Superblock, check_buffer, check_commit_order,
 };
 use bf_tree_sync::{Mutex, Table};
 
 /// An in-memory [`PageStore`]: one boxed buffer per page and a free list.
 ///
-/// This is the fast test backend and the store behind `Tree::in_memory`.
 /// `sync` is a no-op; nothing outlives the value. A read or write locks only
 /// its page.
 #[derive(Debug)]
@@ -48,6 +70,10 @@ impl MemStore {
 }
 
 impl PageStore for MemStore {
+    fn superblock(&self) -> &Superblock {
+        &self.superblock
+    }
+
     fn page_size(&self) -> usize {
         self.superblock.page_size
     }
@@ -56,9 +82,11 @@ impl PageStore for MemStore {
         self.pages.len() as u64
     }
 
+    fn state(&self) -> State {
+        *self.state.lock()
+    }
+
     fn alloc(&self) -> Result<PageNumber, StoreError> {
-        // Allocate the buffer before taking the free-list mutex.
-        let bytes = vec![0; self.superblock.page_size].into_boxed_slice();
         let mut free = self.free.lock();
         if let Some(index) = free.pop() {
             let page = self.pages.get(index).expect("freed pages exist");
@@ -67,6 +95,7 @@ impl PageStore for MemStore {
             return Ok(page_number(index));
         }
 
+        let bytes = vec![0; self.superblock.page_size].into_boxed_slice();
         let index = self.pages.len();
         self.pages.grow_to(index + 1);
         *self.pages.get(index).expect("just grown").bytes.lock() = bytes;
@@ -89,6 +118,7 @@ impl PageStore for MemStore {
 
     fn read(&self, page_number: PageNumber, buf: &mut [u8]) -> Result<(), StoreError> {
         let page = self.page(page_number)?;
+
         check_buffer(self.superblock.page_size, buf)?;
 
         buf.copy_from_slice(&page.bytes.lock());
@@ -98,7 +128,9 @@ impl PageStore for MemStore {
 
     fn write(&self, page_number: PageNumber, buf: &[u8]) -> Result<(), StoreError> {
         let page = self.page(page_number)?;
+
         check_buffer(self.superblock.page_size, buf)?;
+
         if page.freed.load(Ordering::Acquire) {
             return Err(StoreError::FreedPage(page_number));
         }
@@ -112,22 +144,40 @@ impl PageStore for MemStore {
         Ok(())
     }
 
-    fn superblock(&self) -> &Superblock {
-        &self.superblock
-    }
-
-    fn state(&self) -> State {
-        *self.state.lock()
-    }
-
     fn commit(&self, state: &State) -> Result<(), StoreError> {
         let mut current = self.state.lock();
         check_commit_order(&current, state)?;
+
         *current = *state;
+
         Ok(())
     }
 }
 
 fn page_number(index: usize) -> PageNumber {
     PageNumber::new(index as u64).expect("page counts stay below u64::MAX")
+}
+
+#[cfg(test)]
+mod tests {
+    use bf_tree_store::contract::{contract_superblock, verify};
+
+    use super::*;
+
+    #[test]
+    fn satisfies_page_store_contract() {
+        verify(|| Box::new(MemStore::new(contract_superblock()).unwrap()));
+    }
+
+    #[test]
+    fn rejects_invalid_superblock() {
+        let bad = Superblock {
+            page_size: 0,
+            ..contract_superblock()
+        };
+        assert!(matches!(
+            MemStore::new(bad).err(),
+            Some(StoreError::InvalidSuperblock(_))
+        ));
+    }
 }

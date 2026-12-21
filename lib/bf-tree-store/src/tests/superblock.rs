@@ -150,15 +150,3 @@ fn copies_that_disagree_on_the_configuration_are_rejected() {
         ))
     );
 }
-
-#[test]
-fn mem_store_rejects_an_invalid_superblock() {
-    let bad = Superblock {
-        page_size: 0,
-        ..superblock(128)
-    };
-    assert!(matches!(
-        MemStore::new(bad).err(),
-        Some(StoreError::InvalidSuperblock(_))
-    ));
-}
