@@ -18,7 +18,7 @@ peppy_rust_library(
     ],
     test_deps = [
         # SimStore, for the crash tests (plan 0030).
-        "//lib/bf-tree-store:bf-tree-store-sim",
+        "//lib/bf-tree-store-sim:bf-tree-store-sim",
         "//third-party/rust:crc32c",
         "//third-party/rust:tempfile",
     ],
@@ -33,7 +33,8 @@ peppy_rust_library(
                 "//lib/bf-tree-mini-page:bf-tree-mini-page",
                 "//lib/bf-tree-node-id:bf-tree-node-id",
                 "//lib/bf-tree-page:bf-tree-page",
-                "//lib/bf-tree-store:bf-tree-store-sim",
+                "//lib/bf-tree-store:bf-tree-store",
+                "//lib/bf-tree-store-sim:bf-tree-store-sim",
                 "//lib/bf-tree-sync:bf-tree-sync",
                 "//third-party/rust:arc-swap",
                 "//third-party/rust:thiserror",

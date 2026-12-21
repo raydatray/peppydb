@@ -77,20 +77,25 @@ def query():
     return targets
 
 
-def dependency_line(package, dep, third_party, targets):
+def dependency_line(package, dep, third_party, targets, optional=False):
     """The Cargo.toml line for one Buck2 dependency of `package`."""
     dep_package, dep_name = dep
     if dep_package == "third-party/rust":
         if dep_name not in third_party:
             sys.exit(f"autocargo: {dep_name} is not in third-party/rust/Cargo.toml")
+        if optional:
+            return dep_name, f"{dep_name} = {{ workspace = true, optional = true }}"
         return dep_name, f"{dep_name}.workspace = true"
     if dep_package.startswith(FIRST_PARTY):
         rel = os.path.relpath(ROOT / dep_package, ROOT / package)
         features = targets[dep]["features"]
         name = base_name(dep, targets)
+        attrs = [f'path = "{rel}"']
         if features:
-            return name, f'{name} = {{ path = "{rel}", features = {toml_value(features)} }}'
-        return name, f'{name} = {{ path = "{rel}" }}'
+            attrs.append(f"features = {toml_value(features)}")
+        if optional:
+            attrs.append("optional = true")
+        return name, f"{name} = {{ {', '.join(attrs)} }}"
     sys.exit(f"autocargo: unsupported dependency //{dep_package}:{dep_name} of {package}")
 
 
@@ -148,13 +153,17 @@ def render(targets):
             if vpackage != package or v["type"] != "rust_library" or not v["features"]:
                 continue
             for feature in v["features"]:
-                enables = sorted(
-                    f"{base_name(d, targets)}/{f}"
-                    for d in v["deps"]
-                    if d[0].startswith(FIRST_PARTY)
-                    for f in targets[d]["features"]
-                )
-                features[feature] = enables
+                enables = []
+                for d in v["deps"]:
+                    dep_key = base_name(d, targets) if d[0].startswith(FIRST_PARTY) else d[1]
+                    if dep_key not in deps:
+                        k, line = dependency_line(package, d, third_party, targets, optional=True)
+                        deps[k] = line
+                        enables.append(f"dep:{k}")
+                    elif d[0].startswith(FIRST_PARTY):
+                        for f in targets[d]["features"]:
+                            enables.append(f"{dep_key}/{f}")
+                features[feature] = sorted(set(enables))
 
         lines = [
             f"# {MARKER} from {package}/BUCK. Do not edit.",

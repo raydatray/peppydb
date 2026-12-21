@@ -14,17 +14,18 @@ bf-tree-mini-page = { path = "../bf-tree-mini-page" }
 bf-tree-node-id = { path = "../bf-tree-node-id" }
 bf-tree-page = { path = "../bf-tree-page" }
 bf-tree-store = { path = "../bf-tree-store" }
+bf-tree-store-sim = { path = "../bf-tree-store-sim", optional = true }
 bf-tree-sync = { path = "../bf-tree-sync" }
 thiserror.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
-bf-tree-store = { path = "../bf-tree-store", features = ["sim"] }
+bf-tree-store-sim = { path = "../bf-tree-store-sim" }
 crc32c.workspace = true
 tempfile.workspace = true
 
 [features]
-sim = ["bf-tree-store/sim"]
+sim = ["dep:bf-tree-store-sim"]
 
 [lints]
 workspace = true

@@ -22,7 +22,7 @@ pub(super) fn new_store(config: &TreeConfig) -> FaultStore {
 
 /// The store after a crash, with each choice drawn from `rng`.
 pub(super) fn crashed(store: &FaultStore, rng: &mut Rng) -> FaultStore {
-    FaultStore::from_image(&store.crash_with(|bound| rng.below(bound)))
+    FaultStore::from_image(&store.crash(rng.below(u64::MAX)))
 }
 
 /// A deterministic generator.
