@@ -583,7 +583,7 @@ impl Tree {
         };
         let root = {
             let leaf = leaves.alloc()?;
-            let mut bytes = vec![0; config.leaf_capacity];
+            let mut bytes = bf_tree_store::AlignedBuf::zeroed(config.leaf_capacity);
             Page::init_with_fences(&mut bytes, unbounded)?;
             leaves.write_through(&mut [(leaf.id(), &mut bytes)])?;
             leaf.id()

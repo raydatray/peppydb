@@ -6,7 +6,7 @@ use std::io::Write;
 
 use super::open::{select, tile};
 use super::{Tree, TreeError};
-use bf_tree_store::{COPY_BYTES, State};
+use bf_tree_store::{AlignedBuf, COPY_BYTES, State};
 
 impl Tree {
     /// Write the committed image to `out` as a store file, and return its
@@ -48,7 +48,7 @@ impl Tree {
         store.superblock().encode(&state, &mut block)?;
         out.write_all(&block).map_err(output)?; // copy 0
         out.write_all(&block).map_err(output)?; // copy 1
-        let mut page = vec![0; store.page_size()];
+        let mut page = AlignedBuf::zeroed(store.page_size());
         for chosen in chosen.values() {
             store.read(chosen.page_number, &mut page)?;
             out.write_all(&page).map_err(output)?;

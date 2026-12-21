@@ -18,7 +18,7 @@ use super::{Tree, TreeConfig, TreeError};
 use bf_tree_inner::{HEADER_BYTES, InnerError, InnerNode, entry_size};
 use bf_tree_node_id::{ChildRef, LeafId};
 use bf_tree_page::{Fence, KeyRef, Page, PageError};
-use bf_tree_store::{PageNumber, PageStore, StoreError, Superblock};
+use bf_tree_store::{AlignedBuf, PageNumber, PageStore, StoreError, Superblock};
 use bf_tree_sync::atomic::Ordering;
 
 impl Tree {
@@ -58,7 +58,7 @@ impl Tree {
         // Pages written after the committed checkpoint must not reappear
         // after a later commit: zero them, sync, and only then release them.
         if !selection.erased.is_empty() {
-            let zeros = vec![0; store.page_size()];
+            let zeros = AlignedBuf::zeroed(store.page_size());
             for page_number in &selection.erased {
                 store.write(*page_number, &zeros)?;
             }
@@ -160,7 +160,7 @@ pub(super) fn select_in_runs(
     };
     // Pages that fail their checksum, with their raw header claims.
     let mut suspects = Vec::new();
-    let mut buf = vec![0; page_size * run as usize];
+    let mut buf = AlignedBuf::zeroed(page_size * run as usize);
     for start in (0..page_count).step_by(run as usize) {
         let pages = run.min(page_count - start) as usize;
         let first = PageNumber::new(start).expect("page counts stay below u64::MAX");

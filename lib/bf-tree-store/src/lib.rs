@@ -29,8 +29,60 @@
 pub mod contract;
 mod superblock;
 
+use std::ops::{Deref, DerefMut};
+
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+
 #[cfg(test)]
 use superblock::ENCODED_BYTES;
+
+/// Hardware alignment quantum for `O_DIRECT` and future `io_uring` buffers.
+pub const DIRECT_ALIGN: usize = 4096;
+
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C, align(4096))]
+struct AlignedBlock([u8; DIRECT_ALIGN]);
+
+/// Caller-owned 4096-byte-aligned byte buffer for `O_DIRECT` and future
+/// `io_uring` transfers, without `unsafe`.
+#[derive(Clone, Debug)]
+pub struct AlignedBuf {
+    blocks: Vec<AlignedBlock>,
+    len: usize,
+}
+
+impl AlignedBuf {
+    /// Allocate a zeroed 4096-byte-aligned buffer of `len` bytes.
+    pub fn zeroed(len: usize) -> Self {
+        let count = len.div_ceil(DIRECT_ALIGN).max(1);
+        Self {
+            blocks: vec![AlignedBlock([0; DIRECT_ALIGN]); count],
+            len,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.blocks.as_bytes()[..self.len]
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.blocks.as_mut_bytes()[..self.len]
+    }
+}
+
+impl Deref for AlignedBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for AlignedBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
 
 /// The position of a page in the store. Page numbers are not leaves: a
 /// leaf's page may move to another page number, and the page header names
