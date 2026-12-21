@@ -27,10 +27,8 @@
 //! ```
 
 pub mod contract;
-mod file;
 mod superblock;
 
-pub use file::{FileStore, Io};
 #[cfg(test)]
 use superblock::ENCODED_BYTES;
 

@@ -1,7 +1,7 @@
 //! Damaged and inconsistent stored pages, on both backends (plan 0017).
 
 use super::*;
-use bf_tree_store::FileStore;
+use crate::FileStore;
 
 fn leaf(raw: u64) -> LeafId {
     LeafId::new(raw).unwrap()

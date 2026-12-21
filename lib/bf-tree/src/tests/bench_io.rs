@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bf_tree_store::FileStore;
+use crate::FileStore;
 
 use super::bench::{GET, PUT, Rng, Shape, hot_keys, measure, thread_counts};
 use super::*;

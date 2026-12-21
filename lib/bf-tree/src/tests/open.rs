@@ -1,8 +1,8 @@
 //! The tiling check and the bulk build of inner levels, as pure functions.
 
 use super::*;
+use crate::FileStore;
 use crate::open::{LeafBounds, build_inner, tile};
-use bf_tree_store::FileStore;
 
 fn leaf(raw: u64) -> LeafId {
     LeafId::new(raw).unwrap()
@@ -518,7 +518,7 @@ fn open_rejects_configurations_the_pages_do_not_respect() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_tree_over_a_direct_store_reopens_at_its_commit() {
-    use bf_tree_store::Io;
+    use crate::Io;
     let dir = match std::env::var_os("PEPPYDB_BENCH_DIR") {
         Some(base) => tempfile::tempdir_in(base).unwrap(),
         None => tempfile::tempdir().unwrap(),

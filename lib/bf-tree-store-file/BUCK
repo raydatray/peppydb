@@ -1,0 +1,13 @@
+load("//build:defs.bzl", "peppy_rust_library")
+
+peppy_rust_library(
+    name = "bf-tree-store-file",
+    deps = [
+        "//lib/bf-tree-store:bf-tree-store",
+        "//lib/bf-tree-sync:bf-tree-sync",
+        "//third-party/rust:libc",
+        "//third-party/rust:zerocopy",
+    ],
+    test_deps = ["//third-party/rust:tempfile"],
+    visibility = ["//lib/bf-tree:"],
+)
