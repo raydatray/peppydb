@@ -1,7 +1,33 @@
+use bf_tree_store::{
+    COPY_BYTES, PAGES_OFFSET, PageNumber, PageStore, State, StoreError, Superblock,
+};
+
 use super::*;
 
+mod direct;
+mod file;
+
+fn superblock(page_size: usize) -> Superblock {
+    Superblock {
+        page_size,
+        inner_capacity: 128,
+        max_key_len: 8,
+        max_value_len: 16,
+    }
+}
+
+fn page(raw: u64) -> PageNumber {
+    PageNumber::new(raw).unwrap()
+}
+
+fn page_image(page_size: usize, fill: u8) -> Vec<u8> {
+    let mut page = vec![fill; page_size];
+    page[2..4].copy_from_slice(&(page_size as u16).to_le_bytes());
+    page
+}
+
 #[test]
-fn file_satisfies_contract() {
+fn satisfies_page_store_contract() {
     #[derive(Debug)]
     struct Owned {
         store: FileStore,
@@ -47,11 +73,11 @@ fn file_satisfies_contract() {
         }
     }
 
-    crate::contract::verify(|| {
+    bf_tree_store::contract::verify(|| {
         let dir = tempfile::tempdir().unwrap();
         let store = FileStore::create(
             dir.path().join("store.bf"),
-            crate::contract::contract_superblock(),
+            bf_tree_store::contract::contract_superblock(),
         )
         .unwrap();
         Box::new(Owned { store, _dir: dir })

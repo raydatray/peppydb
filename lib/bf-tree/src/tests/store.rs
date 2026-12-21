@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use bf_tree_store::FileStore;
+use crate::FileStore;
 
 fn leaf(raw: u64) -> LeafId {
     LeafId::new(raw).unwrap()

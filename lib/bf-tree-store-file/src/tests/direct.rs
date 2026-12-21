@@ -1,7 +1,5 @@
-//! Direct I/O (`Io::Direct`, plan 0023). The Linux parts run natively on
-//! Linux (for example WSL2), with data in `PEPPYDB_BENCH_DIR` when set:
-//! `tmpfs` rejects `O_DIRECT`, so a directory that cannot take it is a skip,
-//! not a pass.
+//! Direct I/O (`Io::Direct`). Linux tests run natively on Linux (e.g., WSL2),
+//! with data in `PEPPYDB_BENCH_DIR` when set.
 
 use super::*;
 
@@ -30,8 +28,6 @@ mod linux {
     use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
 
-    /// A directory for direct-I/O files, or `None` (with a message) if this
-    /// file system rejects `O_DIRECT`.
     fn direct_dir() -> Option<(tempfile::TempDir, PathBuf)> {
         let dir = match std::env::var_os("PEPPYDB_BENCH_DIR") {
             Some(base) => tempfile::tempdir_in(base).unwrap(),
@@ -55,19 +51,22 @@ mod linux {
     }
 
     #[test]
-    fn direct_stores_need_4096_byte_pages() {
+    fn direct_stores_need_4096_byte_multiple_pages() {
         let Some((_dir, path)) = direct_dir() else {
             return;
         };
         assert_eq!(
             FileStore::create_with(&path, superblock(256), Io::Direct).err(),
-            Some(StoreError::DirectIo("direct I/O requires 4096-byte pages"))
+            Some(StoreError::DirectIo(
+                "direct I/O requires a multiple of 4096-byte pages"
+            ))
         );
-        // A cached store with small pages refuses to reopen direct.
         FileStore::create(&path, superblock(256)).unwrap();
         assert_eq!(
             FileStore::open_with(&path, Io::Direct).err(),
-            Some(StoreError::DirectIo("direct I/O requires 4096-byte pages"))
+            Some(StoreError::DirectIo(
+                "direct I/O requires a multiple of 4096-byte pages"
+            ))
         );
     }
 
@@ -77,12 +76,9 @@ mod linux {
             return;
         };
         let store = FileStore::create_with(&path, superblock(PAGE), Io::Direct).unwrap();
-        // A read into a buffer at an odd address fails: the kernel does not
-        // copy through the page cache for this handle.
         let mut buf = vec![0u8; PAGE + 1];
         let error = store.file().read_exact_at(&mut buf[1..], 0).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
-        // The store's own reads handle any buffer, aligned or not.
         let page_number = store.alloc().unwrap();
         store.write(page_number, &page_image(PAGE, 0x42)).unwrap();
         let mut odd = vec![0u8; PAGE + 3];
@@ -112,7 +108,6 @@ mod linux {
         store.commit(&state).unwrap();
         drop(store);
 
-        // Reopen in both modes: the format does not depend on the mode.
         for io in [Io::Cached, Io::Direct] {
             let store = FileStore::open_with(&path, io).unwrap();
             assert_eq!(

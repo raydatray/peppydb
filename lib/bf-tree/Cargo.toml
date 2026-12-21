@@ -14,6 +14,7 @@ bf-tree-mini-page = { path = "../bf-tree-mini-page" }
 bf-tree-node-id = { path = "../bf-tree-node-id" }
 bf-tree-page = { path = "../bf-tree-page" }
 bf-tree-store = { path = "../bf-tree-store" }
+bf-tree-store-file = { path = "../bf-tree-store-file" }
 bf-tree-store-mem = { path = "../bf-tree-store-mem" }
 bf-tree-store-sim = { path = "../bf-tree-store-sim", optional = true }
 bf-tree-sync = { path = "../bf-tree-sync" }

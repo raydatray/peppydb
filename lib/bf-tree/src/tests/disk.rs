@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::*;
-use bf_tree_store::FileStore;
+use crate::FileStore;
 
 const VALUE_LEN: usize = 1000;
 const PER_LEAF: u64 = 3;

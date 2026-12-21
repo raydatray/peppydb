@@ -20,7 +20,6 @@ fn state(checkpoint_id: u64) -> State {
     }
 }
 
-/// One encoded superblock copy.
 fn copy(state: &State) -> Vec<u8> {
     let mut block = vec![0; COPY_BYTES];
     superblock(PAGE).encode(state, &mut block).unwrap();
@@ -73,7 +72,6 @@ fn reopening_sees_written_pages_and_treats_freed_pages_as_live() {
     store.read(page(2), &mut buf).unwrap();
     assert_eq!(buf, page_image(PAGE, 3), "freeing kept the bytes");
 
-    // No scan on open: the freed page is live until a caller frees it.
     assert_eq!(store.alloc().unwrap(), page(4));
     store.free(page(2)).unwrap();
     assert_eq!(
@@ -122,7 +120,6 @@ fn a_torn_commit_reopens_at_the_previous_state() {
     store.commit(&state(2)).unwrap();
     drop(store);
 
-    // Tear copy 2 % 2 = 0 in three ways: garbage, zeros, and half written.
     let clean = fs::read(&path).unwrap();
     let mut half = copy(&state(2));
     half[28..].fill(0);

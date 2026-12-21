@@ -3,7 +3,7 @@ use std::ops::Bound;
 use std::time::Instant;
 
 use super::*;
-use bf_tree_store::FileStore;
+use crate::FileStore;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
