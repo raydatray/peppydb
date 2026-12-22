@@ -18,10 +18,9 @@ use bf_tree_node_id::{ChildRef, InnerId, LeafId};
 use bf_tree_sync::atomic::{AtomicU64, Ordering};
 use bf_tree_sync::{Mutex, MutexGuard};
 
-/// Inner nodes visited from the root to a leaf, each with the child index
-/// that the descent took.
+/// Inner nodes visited from the root to a leaf.
 #[cfg(test)]
-pub(super) type Path = Vec<(InnerId, usize)>;
+pub(super) type Path = Vec<InnerId>;
 
 /// The root word marks a leaf root with this bit; dense IDs never reach it.
 const LEAF_ROOT: u64 = 1 << 63;
@@ -129,13 +128,8 @@ impl Inner {
     }
 
     /// One optimistic descent to the leaf whose fences contain `key`: read
-    /// each frame, then validate its parent. `visit` sees each inner node
-    /// and the child index taken. `Retry` if a writer interfered.
-    pub(super) fn try_descend(
-        &self,
-        key: &[u8],
-        mut visit: impl FnMut(InnerId, usize),
-    ) -> Result<(LeafId, Anchor), Retry> {
+    /// each frame, then validate its parent. `Retry` if a writer interfered.
+    pub(super) fn try_descend(&self, key: &[u8]) -> Result<(LeafId, Anchor), Retry> {
         let word = self.root.load(Ordering::Acquire);
         let mut anchor = Anchor::Root(word);
         let mut child = unpack(word);
@@ -144,11 +138,10 @@ impl Inner {
                 ChildRef::Leaf(leaf) => return Ok((leaf, anchor)),
                 ChildRef::Inner(id) => id,
             };
-            let (version, route) = self.frames.get(id).read(|node| node.route(key))?;
+            let (version, next) = self.frames.get(id).read(|node| node.route(key))?;
             self.check(anchor)?; // read the child, then validate its parent
-            visit(id, route.index);
             anchor = Anchor::Parent(id, version);
-            child = route.child;
+            child = next;
         }
     }
 
@@ -156,21 +149,37 @@ impl Inner {
     pub(super) fn descend(&self, key: &[u8]) -> (LeafId, Anchor) {
         let mut attempt = 0;
         loop {
-            if let Ok(found) = self.try_descend(key, |_, _| {}) {
+            if let Ok(found) = self.try_descend(key) {
                 return found;
             }
             bf_tree_sync::spin(&mut attempt);
         }
     }
 
-    /// [`Inner::descend`] that also records the path.
+    /// [`Inner::descend`] that also records the visited inner node IDs.
     #[cfg(test)]
     pub(super) fn locate(&self, key: &[u8]) -> (LeafId, Path) {
         let mut attempt = 0;
         let mut path = Vec::new();
         loop {
             path.clear();
-            if let Ok((leaf, _)) = self.try_descend(key, |id, index| path.push((id, index))) {
+            let result: Result<_, Retry> = (|| {
+                let word = self.root.load(Ordering::Acquire);
+                let mut anchor = Anchor::Root(word);
+                let mut child = unpack(word);
+                loop {
+                    let id = match child {
+                        ChildRef::Leaf(leaf) => return Ok(leaf),
+                        ChildRef::Inner(id) => id,
+                    };
+                    let (version, next) = self.frames.get(id).read(|node| node.route(key))?;
+                    self.check(anchor)?;
+                    path.push(id);
+                    anchor = Anchor::Parent(id, version);
+                    child = next;
+                }
+            })();
+            if let Ok(leaf) = result {
                 return (leaf, path);
             }
             bf_tree_sync::spin(&mut attempt);
@@ -226,10 +235,11 @@ impl Inner {
                     }
                     let mut half = Image::new();
                     let bytes = Arc::get_mut(&mut half).expect("a fresh image is unshared");
-                    separator = frame
-                        .node_mut()
-                        .split_with_insert(&mut bytes.bytes_mut()[..capacity], &separator, right)?
-                        .separator;
+                    separator = frame.node_mut().split_with_insert(
+                        &mut bytes.bytes_mut()[..capacity],
+                        &separator,
+                        right,
+                    )?;
                     right = ChildRef::Inner(self.frames.alloc(half));
                     left = ChildRef::Inner(id);
                     locked.push(frame);
@@ -285,7 +295,7 @@ impl Inner {
         child: ChildRef,
     ) -> Option<FrameWrite<'_>> {
         let frame = self.frames.get(id).write();
-        (frame.node().route(separator).child == child).then_some(frame)
+        (frame.node().route(separator) == child).then_some(frame)
     }
 
     /// The frame whose route for `separator` names `child`, by a validated
@@ -306,13 +316,13 @@ impl Inner {
                 // A different leaf: the descent raced with a publication.
                 return Err(Retry);
             };
-            let (version, route) = self.frames.get(id).read(|node| node.route(separator))?;
+            let (version, next) = self.frames.get(id).read(|node| node.route(separator))?;
             self.check(anchor)?;
-            if route.child == child {
+            if next == child {
                 return Ok(Some(id));
             }
             anchor = Anchor::Parent(id, version);
-            current = route.child;
+            current = next;
         }
     }
 }

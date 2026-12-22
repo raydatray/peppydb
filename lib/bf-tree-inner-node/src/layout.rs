@@ -1,3 +1,6 @@
+//! Binary layout of an [`InnerNode`](super::InnerNode): header, slot
+//! directory, and payload encoding helpers.
+
 use std::ops::Range;
 
 use zerocopy::little_endian::{U16, U64};
@@ -7,12 +10,22 @@ use bf_tree_node_id::{ChildRef, InnerId, LeafId};
 use bf_tree_page::KeyRef;
 
 pub const HEADER_BYTES: usize = 16;
+
+pub(super) const MIN_CAPACITY: usize = 64;
+pub(super) const MAX_CAPACITY: usize = 4096;
+pub(super) const CAPACITY_STEP: usize = 64;
 pub(super) const SLOT_BYTES: usize = 8;
 pub(super) const INLINE_KEY_BYTES: usize = 4;
 pub(super) const CHILD_BYTES: usize = 8;
+pub(super) const MAX_SLOTS: usize = (MAX_CAPACITY - HEADER_BYTES) / (SLOT_BYTES + CHILD_BYTES);
 
-const LEAF_CHILDREN: u16 = 0;
-const INNER_CHILDREN: u16 = 1;
+pub(super) const LEAF_CHILDREN: u16 = 0;
+pub(super) const INNER_CHILDREN: u16 = 1;
+
+/// Slot, key tail, and right-child bytes for one separator.
+pub fn entry_size(key_len: usize) -> usize {
+    SLOT_BYTES + tail_len(key_len) + CHILD_BYTES
+}
 
 #[derive(Debug, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
@@ -49,6 +62,7 @@ impl Slot {
     pub(super) fn new(offset: u16, key: KeyRef<'_>) -> Self {
         let inline = key.prefix();
         debug_assert_eq!(inline.len(), key.len().min(INLINE_KEY_BYTES));
+
         let mut inline_key = [0; INLINE_KEY_BYTES];
         inline_key[..inline.len()].copy_from_slice(inline);
 
@@ -85,11 +99,6 @@ pub(super) fn tail_len(key_len: usize) -> usize {
     key_len.saturating_sub(INLINE_KEY_BYTES)
 }
 
-/// Slot, key tail, and right-child bytes for one separator.
-pub fn entry_size(key_len: usize) -> usize {
-    SLOT_BYTES + tail_len(key_len) + CHILD_BYTES
-}
-
 /// View a contiguous key split into its inline bytes and tail, as stored.
 pub(super) fn stored_parts(key: &[u8]) -> KeyRef<'_> {
     let (inline, tail) = key.split_at(key.len().min(INLINE_KEY_BYTES));
@@ -104,6 +113,10 @@ pub(super) fn encode_kind(child: ChildRef) -> u16 {
     }
 }
 
+pub(super) fn is_valid_raw_child(raw: u64) -> bool {
+    LeafId::new(raw).is_some()
+}
+
 /// Decode a stored child. Any nonzero kind decodes as inner, and the reserved
 /// raw value decodes as `u64::MAX - 1`, so decoding is total over any bytes.
 /// Valid nodes never store either case.
@@ -114,4 +127,18 @@ pub(super) fn decode_child(kind: u16, raw: u64) -> ChildRef {
         LEAF_CHILDREN => ChildRef::Leaf(LeafId::new(raw).expect("raw ID is not reserved")),
         _ => ChildRef::Inner(InnerId::new(raw).expect("raw ID is not reserved")),
     }
+}
+
+/// First `INLINE_KEY_BYTES` of `key`, zero-padded on the right, as a
+/// big-endian `u32` matching a slot's `inline_key`.
+pub(super) fn inline_word(key: &[u8]) -> u32 {
+    let bytes = match key {
+        [a, b, c, d, ..] => [*a, *b, *c, *d],
+        [a, b, c] => [*a, *b, *c, 0],
+        [a, b] => [*a, *b, 0, 0],
+        [a] => [*a, 0, 0, 0],
+        [] => [0; INLINE_KEY_BYTES],
+    };
+
+    u32::from_be_bytes(bytes)
 }

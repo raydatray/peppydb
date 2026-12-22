@@ -38,21 +38,21 @@ fn two_level_routes_at_and_between_separators() {
     let tree = two_level();
     assert_eq!(tree.height(), 2);
     assert_eq!(tree.check_invariants(), Ok(()));
-    let cases: [(&[u8], u64, usize); 9] = [
-        (b"", 0, 0),
-        (b"a", 0, 0),
-        (b"ez", 0, 0),
-        (b"f", 1, 1),
-        (b"f\0", 1, 1),
-        (b"lzzz", 1, 1),
-        (b"m", 2, 2),
-        (b"q", 2, 2),
-        (b"\xff", 2, 2),
+    let cases: [(&[u8], u64); 9] = [
+        (b"", 0),
+        (b"a", 0),
+        (b"ez", 0),
+        (b"f", 1),
+        (b"f\0", 1),
+        (b"lzzz", 1),
+        (b"m", 2),
+        (b"q", 2),
+        (b"\xff", 2),
     ];
-    for (key, expected_leaf, index) in cases {
+    for (key, expected_leaf) in cases {
         assert_eq!(
             tree.locate(key),
-            (leaf(expected_leaf), vec![(inner(0), index)]),
+            (leaf(expected_leaf), vec![inner(0)]),
             "{key:?}"
         );
         assert_eq!(tree.find_leaf(key), leaf(expected_leaf));
@@ -71,17 +71,17 @@ fn three_level_records_the_full_path() {
     assert_eq!(tree.height(), 3);
     assert_eq!(tree.check_invariants(), Ok(()));
     // Inner IDs: 0 = left, 1 = right, 2 = root.
-    type Case = (&'static [u8], u64, [(u64, usize); 2]);
+    type Case = (&'static [u8], u64, [u64; 2]);
     let cases: [Case; 6] = [
-        (b"a", 0, [(2, 0), (0, 0)]),
-        (b"f", 1, [(2, 0), (0, 1)]),
-        (b"lz", 1, [(2, 0), (0, 1)]),
-        (b"m", 2, [(2, 1), (1, 0)]),
-        (b"t", 3, [(2, 1), (1, 1)]),
-        (b"zzz", 3, [(2, 1), (1, 1)]),
+        (b"a", 0, [2, 0]),
+        (b"f", 1, [2, 0]),
+        (b"lz", 1, [2, 0]),
+        (b"m", 2, [2, 1]),
+        (b"t", 3, [2, 1]),
+        (b"zzz", 3, [2, 1]),
     ];
     for (key, expected_leaf, path) in cases {
-        let path: Vec<_> = path.iter().map(|&(id, index)| (inner(id), index)).collect();
+        let path: Vec<_> = path.iter().map(|&id| inner(id)).collect();
         assert_eq!(tree.locate(key), (leaf(expected_leaf), path), "{key:?}");
     }
     for key in [&b"a"[..], b"e", b"f", b"lz", b"m", b"s", b"t", b"zz"] {

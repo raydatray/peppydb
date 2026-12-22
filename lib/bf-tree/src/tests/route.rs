@@ -108,7 +108,7 @@ fn a_write_through_a_stale_route_lands_in_the_right_half() {
 
 /// The parent frame of the leaf that owns `key`, or `None` for a leaf root.
 fn parent_of(tree: &Tree, key: &[u8]) -> Option<InnerId> {
-    tree.locate(key).1.last().map(|&(id, _)| id)
+    tree.locate(key).1.last().copied()
 }
 
 /// Put keys just above `base` until the leaf count grows.
@@ -139,11 +139,11 @@ fn a_held_frame_makes_a_descent_retry_at_once() {
     let ChildRef::Inner(root) = tree.root() else {
         panic!("an inner root");
     };
-    assert!(tree.inner.try_descend(&key(0), |_, _| {}).is_ok());
+    assert!(tree.inner.try_descend(&key(0)).is_ok());
     let guard = tree.inner.frames().get(root).write();
-    assert_eq!(tree.inner.try_descend(&key(0), |_, _| {}), Err(Retry));
+    assert_eq!(tree.inner.try_descend(&key(0)), Err(Retry));
     drop(guard);
-    let (leaf, _) = tree.inner.try_descend(&key(0), |_, _| {}).unwrap();
+    let (leaf, _) = tree.inner.try_descend(&key(0)).unwrap();
     assert_eq!(leaf, tree.find_leaf(&key(0)));
 }
 

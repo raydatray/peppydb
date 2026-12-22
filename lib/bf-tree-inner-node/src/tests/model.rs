@@ -41,16 +41,13 @@ impl Model {
         }
     }
 
-    fn route(&self, key: &[u8]) -> Route {
+    fn route(&self, key: &[u8]) -> ChildRef {
         let index = self
             .entries
             .iter()
             .filter(|(separator, _)| separator.as_slice() <= key)
             .count();
-        Route {
-            index,
-            child: self.child(index).unwrap(),
-        }
+        self.child(index).unwrap()
     }
 
     fn check(&self, key: &[u8], child: ChildRef) -> Result<usize, InnerError> {
@@ -83,18 +80,6 @@ impl Model {
         }
         self.entries.insert(position, (key.to_vec(), child));
         Ok(())
-    }
-
-    fn replace(&mut self, index: usize, child: ChildRef) -> Result<ChildRef, InnerError> {
-        let old = self.child(index).ok_or(InnerError::InvalidChildIndex)?;
-        if child.is_leaf() != self.first.is_leaf() {
-            return Err(InnerError::ChildKindMismatch);
-        }
-        match index {
-            0 => self.first = child,
-            _ => self.entries[index - 1].1 = child,
-        }
-        Ok(old)
     }
 
     /// The virtual sequence with the pending entry, without changing `self`.
@@ -200,6 +185,7 @@ fn validate(bytes: &[u8], model: &Model) {
 
 fn compare(node: &InnerNode, model: &Model) {
     validate(node.as_bytes(), model);
+    assert!(InnerNode::validate(node.as_bytes()).is_ok());
     assert_eq!(node.len(), model.entries.len());
     assert_eq!(node.free_bytes(), model.capacity - model.used());
     let stored: Vec<_> = node
@@ -264,18 +250,20 @@ fn queries(model: &Model, rng: &mut Rng) -> Vec<Vec<u8>> {
 
 /// Compose a one-separator parent over the split outputs and check every
 /// sampled query against the unsplit virtual sequence.
-fn check_composed_routing(merged: &Model, split: &InnerSplit<'_>, left: &InnerNode, rng: &mut Rng) {
+fn check_composed_routing(
+    merged: &Model,
+    separator: &[u8],
+    left: &InnerNode,
+    right: &InnerNode,
+    rng: &mut Rng,
+) {
     for query in queries(merged, rng) {
-        let side = if query < split.separator {
+        let side = if query.as_slice() < separator {
             left
         } else {
-            &*split.right
+            right
         };
-        assert_eq!(
-            side.route(&query).child,
-            merged.route(&query).child,
-            "{query:?}"
-        );
+        assert_eq!(side.route(&query), merged.route(&query), "{query:?}");
     }
 }
 
@@ -291,7 +279,7 @@ fn run(capacity: usize, leaves: bool, seed: u64, steps: usize) -> usize {
     for _ in 0..steps {
         let node = InnerNode::mut_from_bytes(&mut storage).unwrap();
         match rng.below(10) {
-            0..=5 => {
+            0..=7 => {
                 let key = rng.key(capacity);
                 let child = rng.child(leaves);
                 let before = node.as_bytes().to_vec();
@@ -302,16 +290,6 @@ fn run(capacity: usize, leaves: bool, seed: u64, steps: usize) -> usize {
                 }
                 if result == Err(InnerError::NodeFull) && rng.below(2) == 0 {
                     splits += usize::from(split(node, &mut model, &key, child, &mut rng));
-                }
-            }
-            6..=7 => {
-                let index = rng.below(model.entries.len() + 3);
-                let child = rng.child(leaves);
-                let before = node.as_bytes().to_vec();
-                let result = node.replace_child(index, child);
-                assert_eq!(result, model.replace(index, child));
-                if result.is_err() {
-                    assert_eq!(node.as_bytes(), before);
                 }
             }
             _ => {
@@ -346,22 +324,23 @@ fn split(
             assert_eq!(right_storage, vec![0xa5; model.capacity]);
             false
         }
-        Ok(split) => {
+        Ok(promoted) => {
             let (separator, left, right) = expected.unwrap();
-            assert_eq!(split.separator, separator);
-            compare(split.right, &right);
+            let right_node = InnerNode::ref_from_bytes(&right_storage).unwrap();
+            assert_eq!(promoted, separator);
+            compare(right_node, &right);
             compare(node, &left);
-            check_composed_routing(&merged.unwrap(), &split, node, rng);
+            check_composed_routing(&merged.unwrap(), &promoted, node, right_node, rng);
             // Children are conserved: m separators had m + 1 children.
             assert_eq!(
-                node.child_count() + split.right.child_count(),
+                node.child_count() + right_node.child_count(),
                 model.entries.len() + 2
             );
 
             if rng.below(2) == 0 {
                 *model = left;
             } else {
-                node.as_mut_bytes().copy_from_slice(split.right.as_bytes());
+                node.as_mut_bytes().copy_from_slice(right_node.as_bytes());
                 *model = right;
             }
             true
