@@ -5,7 +5,7 @@
 //! its right child. All children of one node have the same kind.
 //!
 //! ```
-//! use bf_tree_inner::InnerNode;
+//! use bf_tree_inner_node::InnerNode;
 //! use bf_tree_node_id::{ChildRef, LeafId};
 //!
 //! let leaf = |raw| ChildRef::Leaf(LeafId::new(raw).unwrap());
@@ -87,6 +87,7 @@ impl InnerNode {
         bytes.fill(0);
 
         let node = Self::mut_from_bytes(bytes).expect("capacity holds the header");
+
         // The validated capacity bounds both encoded sizes to u16.
         node.header.capacity.set(capacity as u16);
         node.header

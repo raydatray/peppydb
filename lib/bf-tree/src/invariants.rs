@@ -1,7 +1,7 @@
 use zerocopy::FromBytes;
 
 use super::Tree;
-use bf_tree_inner::InnerNode;
+use bf_tree_inner_node::InnerNode;
 use bf_tree_node_id::{ChildRef, InnerId, LeafId};
 use bf_tree_page::{Fence, Fences, KeyRef, Page};
 

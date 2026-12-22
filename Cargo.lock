@@ -184,7 +184,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "bf-tree-circular-buffer",
- "bf-tree-inner",
+ "bf-tree-inner-node",
  "bf-tree-mini-page",
  "bf-tree-node-id",
  "bf-tree-page",
@@ -209,7 +209,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "bf-tree-inner"
+name = "bf-tree-inner-node"
 version = "0.1.0"
 dependencies = [
  "bf-tree-node-id",

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::TreeError;
 use super::frames::{FrameWrite, Frames, Image, Retry, Snapshot};
-use bf_tree_inner::{InnerError, InnerNode};
+use bf_tree_inner_node::{InnerError, InnerNode};
 use bf_tree_node_id::{ChildRef, InnerId, LeafId};
 use bf_tree_sync::atomic::{AtomicU64, Ordering};
 use bf_tree_sync::{Mutex, MutexGuard};

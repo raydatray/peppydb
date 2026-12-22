@@ -26,7 +26,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use bf_tree_inner::InnerNode;
+use bf_tree_inner_node::InnerNode;
 use bf_tree_node_id::InnerId;
 use bf_tree_sync::Table;
 use bf_tree_sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};

@@ -15,7 +15,7 @@ use std::ops::Range;
 use super::inner::Inner;
 use super::leaf_map::LeafMap;
 use super::{Tree, TreeConfig, TreeError};
-use bf_tree_inner::{HEADER_BYTES, InnerError, InnerNode, entry_size};
+use bf_tree_inner_node::{HEADER_BYTES, InnerError, InnerNode, entry_size};
 use bf_tree_node_id::{ChildRef, LeafId};
 use bf_tree_page::{Fence, KeyRef, Page, PageError};
 use bf_tree_store::{AlignedBuf, PageNumber, PageStore, StoreError, Superblock};
