@@ -1,5 +1,5 @@
 use bf_tree_store::{
-    COPY_BYTES, PAGES_OFFSET, PageNumber, PageStore, State, StoreError, Superblock,
+    PAGES_OFFSET, PageNumber, PageStore, SUPERBLOCK_BYTES, State, StoreError, Superblock,
 };
 
 use super::*;

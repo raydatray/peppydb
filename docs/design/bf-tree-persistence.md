@@ -106,7 +106,7 @@ flowchart LR
     area --> pages
 ```
 
-- Superblock copy `c` is at byte `c * COPY_BYTES` (`COPY_BYTES = 4096`),
+- Superblock copy `c` is at byte `c * SUPERBLOCK_BYTES` (`SUPERBLOCK_BYTES = 4096`),
   whatever the page size. Each copy therefore has a known offset, and
   `FileStore::open` never infers the page size from a damaged copy.
 - Page number `i` is at byte `PAGES_OFFSET + i * page_size`

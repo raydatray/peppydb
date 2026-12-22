@@ -12,7 +12,7 @@
 //! its bytes until it is reused.
 //!
 //! ```
-//! use bf_tree_store::{COPY_BYTES, State, Superblock};
+//! use bf_tree_store::{SUPERBLOCK_BYTES, State, Superblock};
 //!
 //! let superblock = Superblock {
 //!     page_size: 256,
@@ -21,7 +21,7 @@
 //!     max_value_len: 16,
 //! };
 //! let state = State { checkpoint_id: 1, applied_seq: 4, write_seq: 4 };
-//! let mut copy = vec![0; COPY_BYTES];
+//! let mut copy = vec![0; SUPERBLOCK_BYTES];
 //! superblock.encode(&state, &mut copy).unwrap();
 //! assert_eq!(Superblock::decode(&copy).unwrap(), (superblock, state));
 //! ```
@@ -32,9 +32,6 @@ mod superblock;
 use std::ops::{Deref, DerefMut};
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
-
-#[cfg(test)]
-use superblock::ENCODED_BYTES;
 
 /// Hardware alignment quantum for `O_DIRECT` and future `io_uring` buffers.
 pub const DIRECT_ALIGN: usize = 4096;
@@ -109,7 +106,7 @@ impl PageNumber {
     }
 }
 
-pub use superblock::{COPY_BYTES, MAGIC, PAGES_OFFSET, State, Superblock, VERSION};
+pub use superblock::{MAGIC, PAGES_OFFSET, SUPERBLOCK_BYTES, State, Superblock, VERSION};
 
 /// A rejected store operation.
 ///
@@ -130,7 +127,6 @@ pub enum StoreError {
     TruncatedFile,
     #[error("neither superblock copy is intact")]
     NoSuperblock,
-    /// Direct I/O was requested where it is unavailable.
     #[error("direct I/O unavailable: {0}")]
     DirectIo(&'static str),
     #[error("commit of checkpoint {got} does not follow checkpoint {current}")]
@@ -188,10 +184,12 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
                 actual: buf.len(),
             });
         }
+
         buf.chunks_mut(page_size)
             .zip(first.raw()..)
             .try_for_each(|(page, raw)| {
                 let page_number = PageNumber::new(raw).ok_or(StoreError::UnknownPage(first))?;
+
                 self.read(page_number, page)
             })
     }
@@ -226,6 +224,7 @@ pub fn check_commit_order(current: &State, next: &State) -> Result<(), StoreErro
             got: next.checkpoint_id,
         });
     }
+
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 # 0041: Split `bf-tree-store` backends into sub-crates, model-check superblock commits, and prepare for larger pages & `io_uring`
 
-**Status:** Agreed
+**Status:** Complete
 
 **Design references:** [BF-Tree leaf storage](../design/bf-tree-leaf-store.md),
 [BF-Tree persistence](../design/bf-tree-persistence.md),
@@ -208,7 +208,7 @@ Invariants checked by TLC across all reachable multi-crash chains:
 
 ## Proposed commit stack
 
-### `[1/7][bf-tree-store-v2][plan] draft store v2 simplification and crate split plan`
+### `[1/8][bf-tree-store-v2][plan] draft store v2 simplification and crate split plan`
 
 - **Purpose:** Record the crate split, `PageStore` updates, `FileStore`
   zero-alloc improvements, TLA+ spec scope, and stack plan in
@@ -216,7 +216,7 @@ Invariants checked by TLC across all reachable multi-crash chains:
 - **Core changes:** Add `docs/plans/0041-bf-tree-store-v2.md`.
 - **Verification:** Plan review.
 
-### `[2/7][bf-tree-store-v2][spec] model-check dual-superblock commits in TLA+`
+### `[2/8][bf-tree-store-v2][spec] model-check dual-superblock commits in TLA+`
 
 - **Purpose:** Exhaustively verify the ping-pong superblock commit and
   crash-recovery protocol across chained crashes and torn writes.
@@ -226,24 +226,41 @@ Invariants checked by TLC across all reachable multi-crash chains:
 - **Verification:** `tools/buck2 test //lib/bf-tree-store:superblock-commit-tla`
   and `tools/autocargo --check`.
 
-### `[3/7][bf-tree-store-v2][trait] group PageStore, add write_batch, align Scratch, and expose shared contract`
+### `[3/8][bf-tree-store-v2][trait] group PageStore, add write_batch, align Scratch, and expose shared contract`
 
 - **Purpose:** Group `PageStore` methods logically, add `write_batch`, 4 KiB-align
   `bf-tree`'s `Scratch`, and expose `bf_tree_store::contract` so each backend
   sub-crate can run the shared `PageStore` contract tests.
 - **Core changes:**
   - `lib/bf-tree-store/src/lib.rs`: reorder `PageStore` methods, add
-    `write_batch`, export `check_buffer` / `check_commit_order` (or small
-    validation helpers) and `pub mod contract`.
+    `write_batch`, export `check_buffer` / `check_commit_order` and
+    `pub mod contract`.
   - Remove `lib/bf-tree-store/src/tests/crc.rs`.
   - `lib/bf-tree/src/leaf_map.rs`: 4 KiB-align `Scratch`, use `write_batch` in
     `write_through`.
 - **Verification:** `tools/buck2 test //lib/bf-tree-store/... //lib/bf-tree/...`.
 
-### `[4/7][bf-tree-store-v2][mem] extract MemStore into lib/bf-tree-store-mem`
+### `[4/8][bf-tree-store-v2][sim] extract SimStore into lib/bf-tree-store-sim and drop sim feature variant`
+
+- **Purpose:** Give `SimStore` its own crate and remove `feature_variants` from
+  `lib/bf-tree-store/BUCK` before extracting `mem` and `file` (avoiding a
+  two-version `bf-tree-store` diamond in `bf-tree:bf-tree-sim`).
+- **Core changes:**
+  - Create `lib/bf-tree-store-sim/{BUCK,src/lib.rs,src/tests.rs}` with contract
+    + sim tests.
+  - Remove `lib/bf-tree-store/src/sim.rs` and `feature_variants` from
+    `lib/bf-tree-store/BUCK`.
+  - Update `lib/bf-tree/BUCK` (`test_deps` and `sim` variant depend on
+    `//lib/bf-tree-store-sim:bf-tree-store-sim`) and re-export `SimStore` /
+    `SimImage` / `CommitFault` / `SECTOR`; run `tools/autocargo`.
+- **Verification:** `tools/autocargo --check`, `tools/fmt.sh`, `tools/clippy.sh`,
+  and `tools/buck2 test //lib/bf-tree-store/... //lib/bf-tree-store-sim/... //lib/bf-tree/...`.
+
+### `[5/8][bf-tree-store-v2][mem] extract MemStore into lib/bf-tree-store-mem`
 
 - **Purpose:** Give `MemStore` its own minimal crate depending only on
-  `bf-tree-store` and `bf-tree-sync`.
+  `bf-tree-store` and `bf-tree-sync`, and avoid allocating a page buffer on
+  free-list reuse in `MemStore::alloc`.
 - **Core changes:**
   - Create `lib/bf-tree-store-mem/{BUCK,src/lib.rs}` running
     `bf_tree_store::contract::verify`.
@@ -252,43 +269,47 @@ Invariants checked by TLC across all reachable multi-crash chains:
 - **Verification:** `tools/autocargo --check` and
   `tools/buck2 test //lib/bf-tree-store/... //lib/bf-tree-store-mem/... //lib/bf-tree/...`.
 
-### `[5/7][bf-tree-store-v2][file] extract FileStore into lib/bf-tree-store-file with set_len and stack AlignedBlock`
+### `[6/8][bf-tree-store-v2][file] extract FileStore into lib/bf-tree-store-file with set_len and stack AlignedBlock`
 
-- **Purpose:** Give `FileStore` its own crate (isolating `libc`), remove
-  runtime heap allocations and redundant zero-writes, and relax `O_DIRECT`
-  page-size validation to multiples of 4096 B.
+- **Purpose:** Give `FileStore` its own crate (isolating `libc` and leaving
+  `bf-tree-store` free of `libc` and `bf-tree-sync`), remove runtime heap
+  allocations and redundant zero-writes, and relax `O_DIRECT` page-size
+  validation to multiples of 4096 B.
 - **Core changes:**
   - Create `lib/bf-tree-store-file/{BUCK,src/lib.rs,src/tests/...}` with
     `set_len` in `alloc()`, stack `AlignedBlock` in
     `create_with`/`open_with`/`commit`, `is_multiple_of(4096)` in
     `check_direct()`, and contract + file + direct tests.
-  - Remove `lib/bf-tree-store/src/file.rs` and `libc` from
+  - Remove `lib/bf-tree-store/src/file.rs`, `libc`, and `bf-tree-sync` from
     `lib/bf-tree-store/BUCK`; wire `lib/bf-tree/BUCK` and re-export
     `FileStore`/`Io`; run `tools/autocargo`.
 - **Verification:** `tools/autocargo --check` and
   `tools/buck2 test //lib/bf-tree-store/... //lib/bf-tree-store-file/... //lib/bf-tree/...`.
 
-### `[6/7][bf-tree-store-v2][sim] extract SimStore into lib/bf-tree-store-sim and drop sim feature variant`
+### `[7/8][bf-tree-store-v2][aligned] replace thread-local BOUNCE with explicit AlignedBuf`
 
-- **Purpose:** Give `SimStore` its own crate and remove `feature_variants` and
-  `bf-tree-sync` from `lib/bf-tree-store/BUCK`.
+- **Purpose:** Remove permanent per-thread `BOUNCE` buffers from `FileStore`
+  and make 4096-byte buffer alignment explicit for `Io::Direct` and future
+  `io_uring` transfers.
 - **Core changes:**
-  - Create `lib/bf-tree-store-sim/{BUCK,src/lib.rs}` with contract + sim tests.
-  - Remove `lib/bf-tree-store/src/sim.rs` and `feature_variants` /
-    `bf-tree-sync` from `lib/bf-tree-store/BUCK`.
-  - Update `lib/bf-tree/BUCK` (`test_deps` and `sim` variant depend on
-    `//lib/bf-tree-store-sim:bf-tree-store-sim`) and re-export `SimStore` /
-    `SimImage` / `CommitFault` / `SECTOR`; run `tools/autocargo`.
-- **Verification:** `tools/autocargo --check`, `tools/fmt.sh`, `tools/clippy.sh`,
-  and `tools/buck2 test //lib/bf-tree-store/... //lib/bf-tree-store-sim/... //lib/bf-tree/...`.
+  - Add `DIRECT_ALIGN` and `AlignedBuf` (`0 unsafe`) in `bf-tree-store`.
+  - Remove `thread_local! BOUNCE` from `FileStore` (`check_aligned` under
+    `Io::Direct`).
+  - Route `LeafMap::write_back` and `LeafMap::discard` through 4 KiB-aligned
+    `Scratch` (zero steady-state heap allocations), and use `AlignedBuf` in
+    `Tree::open` and `Tree::write_snapshot`.
+- **Verification:** `tools/fmt.sh`, `tools/clippy.sh`, and
+  `tools/buck2 test //lib/bf-tree-store/... //lib/bf-tree-store-file/... //lib/bf-tree/...`.
 
-### `[7/7][bf-tree-store-v2][docs] refresh leaf-store design doc and finalize plan`
+### `[8/8][bf-tree-store-v2][docs] refresh leaf-store design doc and finalize plan`
 
-- **Purpose:** Update `docs/design/bf-tree-leaf-store.md` (crate split,
-  `write_batch`, `set_len`, `O_DIRECT` alignment, `SuperblockCommit.tla`,
+- **Purpose:** Update `docs/design/bf-tree-leaf-store.md` and
+  `docs/design/bf-tree-persistence.md` (crate split, `write_batch`, `set_len`,
+  `AlignedBuf`, `SUPERBLOCK_BYTES`, `SuperblockCommit.tla` cross-references,
   remove stale `RefBits` node) and finalize Plan 0041.
-- **Core changes:** Update `docs/design/bf-tree-leaf-store.md` and
-  `docs/plans/0041-bf-tree-store-v2.md`.
+- **Core changes:** Update design docs, rename `COPY_BYTES` to
+  `SUPERBLOCK_BYTES`, add `Modeled by ... in SuperblockCommit.tla` comments,
+  and finalize `docs/plans/0041-bf-tree-store-v2.md`.
 - **Verification:** Scoped `buck2 uquery` test suite over all affected targets.
 
 ## Open questions
@@ -307,15 +328,39 @@ None.
 ## Progress
 
 - [x] Agree on the design and commit stack with the user.
-- [x] `[1/7][bf-tree-store-v2][plan] draft store v2 simplification and crate split plan`
-- [ ] `[2/7][bf-tree-store-v2][spec] model-check dual-superblock commits in TLA+`
-- [ ] `[3/7][bf-tree-store-v2][trait] group PageStore, add write_batch, align Scratch, and expose shared contract`
-- [ ] `[4/7][bf-tree-store-v2][mem] extract MemStore into lib/bf-tree-store-mem`
-- [ ] `[5/7][bf-tree-store-v2][file] extract FileStore into lib/bf-tree-store-file with set_len and stack AlignedBlock`
-- [ ] `[6/7][bf-tree-store-v2][sim] extract SimStore into lib/bf-tree-store-sim and drop sim feature variant`
-- [ ] `[7/7][bf-tree-store-v2][docs] refresh leaf-store design doc and finalize plan`
-- [ ] Complete verification and update `docs/design/bf-tree-leaf-store.md`.
+- [x] `[1/8][bf-tree-store-v2][plan] draft store v2 simplification and crate split plan`
+- [x] `[2/8][bf-tree-store-v2][spec] model-check dual-superblock commits in TLA+`
+- [x] `[3/8][bf-tree-store-v2][trait] group PageStore, add write_batch, align Scratch, and expose shared contract`
+- [x] `[4/8][bf-tree-store-v2][sim] extract SimStore into lib/bf-tree-store-sim and drop sim feature variant`
+- [x] `[5/8][bf-tree-store-v2][mem] extract MemStore into lib/bf-tree-store-mem`
+- [x] `[6/8][bf-tree-store-v2][file] extract FileStore into lib/bf-tree-store-file with set_len and stack AlignedBlock`
+- [x] `[7/8][bf-tree-store-v2][aligned] replace thread-local BOUNCE with explicit AlignedBuf`
+- [x] `[8/8][bf-tree-store-v2][docs] refresh leaf-store design doc and finalize plan`
+- [x] Complete verification and update `docs/design/bf-tree-leaf-store.md`.
 
 ## Discoveries and plan changes
 
-*(To be updated during implementation.)*
+- **Replaced hidden `thread_local! BOUNCE` with explicit `AlignedBuf` (`[7/8]`):**
+  Removed permanent per-thread bounce buffers from `FileStore` (`Io::Direct`
+  now requires 4096-byte-aligned buffers explicitly), added `AlignedBuf` to
+  `bf-tree-store` for `Tree::open` and `Tree::write_snapshot`, and routed
+  `LeafMap::write_back` and `LeafMap::discard` through `Scratch` (zero
+  steady-state heap allocations).
+
+- **Extract `bf-tree-store-sim` before `mem` and `file`:** While
+  `bf-tree-store` still carried `feature_variants = { "sim": ... }`, any
+  sub-crate depending on `//lib/bf-tree-store:bf-tree-store` created a
+  two-version diamond with `//lib/bf-tree-store:bf-tree-store-sim` in
+  `bf-tree`'s `sim` and test targets. Extracting `bf-tree-store-sim` first
+  (Diff 4) eliminated `feature_variants` from `bf-tree-store` immediately so
+  Diffs 5 and 6 built cleanly.
+- **Verification outcomes:**
+  - `tools/fmt.sh`: clean
+  - `tools/clippy.sh`: 48 targets clean (`0 unsafe` across all `bf-tree-store*` crates)
+  - `tools/autocargo --check`: 23 files up to date
+  - `SuperblockCommit` TLA+ (`//lib/bf-tree-store:superblock-commit-tla`):
+    41,541 states generated, 7,012 distinct states, depth 25, 0 errors
+  - Scoped `buck2 uquery` affected targets: 22/22 pass (`bf-tree-store` 7/7 + 1
+    doctest, `bf-tree-store-mem` 2/2 + 1 doctest, `bf-tree-store-file` 10/10,
+    `bf-tree-store-sim` 5/5, `bf-tree` 182/182, `engine` 43/43, `server-raft`
+    75/75, `server` 32/32, `lincheck`)

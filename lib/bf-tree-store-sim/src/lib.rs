@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use bf_tree_store::{
-    COPY_BYTES, PageNumber, PageStore, State, StoreError, Superblock, check_buffer,
+    PageNumber, PageStore, SUPERBLOCK_BYTES, State, StoreError, Superblock, check_buffer,
     check_commit_order,
 };
 use bf_tree_sync::{Mutex, MutexGuard};
@@ -52,12 +52,12 @@ impl SimImage {
     /// Parse a store file image (two superblock copies followed by pages), as
     /// written by `Tree::write_snapshot`.
     pub fn from_file(bytes: &[u8]) -> Result<Self, StoreError> {
-        if bytes.len() < 2 * COPY_BYTES {
+        if bytes.len() < 2 * SUPERBLOCK_BYTES {
             return Err(StoreError::TruncatedFile);
         }
 
-        let (copy0, rest) = bytes.split_at(COPY_BYTES);
-        let (copy1, pages) = rest.split_at(COPY_BYTES);
+        let (copy0, rest) = bytes.split_at(SUPERBLOCK_BYTES);
+        let (copy1, pages) = rest.split_at(SUPERBLOCK_BYTES);
 
         let (superblock, state) = Superblock::select(copy0, copy1)?;
         if !pages.len().is_multiple_of(superblock.page_size) {

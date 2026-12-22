@@ -19,17 +19,18 @@ the protocol that uses these locks.
 flowchart LR
     Tree --> Inner["Inner: root word + frames, derived, in memory"]
     Tree --> Map["LeafMap"]
-    Map --> E["Table&lt;RwLock&lt;LeafEntry&gt;&gt;: freed, block, refs, version"]
+    Map --> E["Table&lt;RwLock&lt;LeafEntry&gt;&gt;: freed, cached, version"]
     Map --> PT["pages: Table&lt;AtomicU64&gt;, leaf to page number"]
     Map --> SH["write_seq, gate, superseded: shadow paging"]
-    Map --> CB["CircularBuffer: mini-page blocks"]
+    Map --> CB["CircularBuffer: mini-page and full-page blocks"]
     Map --> C["SizeClasses"]
-    Map --> PS["Box&lt;dyn PageStore&gt;"]
-    E -. "block bytes: MiniPage" .-> CB
+    Map --> PS["Box&lt;dyn PageStore&gt; (bf-tree-store)"]
+    E -. "block bytes: MiniPage / Full" .-> CB
     PT -. "page number" .-> PS
-    PS --> Mem["MemStore"]
-    PS --> File["FileStore: two superblock copies, then pages"]
-    Tree -. per thread .-> S["Scratch: page, right"]
+    PS --> Mem["MemStore (bf-tree-store-mem)"]
+    PS --> File["FileStore (bf-tree-store-file)"]
+    PS --> Sim["SimStore (bf-tree-store-sim)"]
+    Tree -. per thread .-> S["Scratch: 4 KiB-aligned page, right"]
 ```
 
 Inner nodes stay in memory and are rebuilt on open. Only leaves cross the
@@ -47,18 +48,41 @@ store.
 
 ```rust
 pub trait PageStore: Send + Sync + std::fmt::Debug {
+    // Metadata
+    fn superblock(&self) -> &Superblock;
     fn page_size(&self) -> usize;
     fn page_count(&self) -> u64;
+    fn state(&self) -> State;
+
+    // Allocation
     fn alloc(&self) -> Result<PageNumber, StoreError>;
     fn free(&self, page_number: PageNumber) -> Result<(), StoreError>;
+
+    // Page I/O
     fn read(&self, page_number: PageNumber, buf: &mut [u8]) -> Result<(), StoreError>;
+    fn read_run(&self, first: PageNumber, buf: &mut [u8]) -> Result<(), StoreError> { /* ... */ }
     fn write(&self, page_number: PageNumber, buf: &[u8]) -> Result<(), StoreError>;
+    fn write_batch(&self, pages: &[(PageNumber, &[u8])]) -> Result<(), StoreError> { /* ... */ }
+
+    // Durability & commit
     fn sync(&self) -> Result<(), StoreError>;
-    fn superblock(&self) -> &Superblock;
-    fn state(&self) -> State;
     fn commit(&self, state: &State) -> Result<(), StoreError>;
 }
 ```
+
+`bf-tree-store` owns the trait, `PageNumber`, `StoreError`, `AlignedBuf`
+(4096-byte-aligned buffers for `O_DIRECT` and future `io_uring` transfers), the
+dual-superblock codec (`Superblock`, `State`), the shared `contract::verify`
+test suite, and the `SuperblockCommit.tla` TLC model check (verifying ping-pong
+superblock crash recovery across torn writes and reopens). Each backend lives in
+its own sub-crate: `bf-tree-store-mem` (`MemStore`), `bf-tree-store-file`
+(`FileStore`, `Io::Cached` and Linux `Io::Direct` for any 4 KiB-multiple
+`page_size` with explicit 4 KiB buffer alignment and no hidden thread-local
+bounce buffer, `set_len` file extension, and stack `AlignedBlock` superblock
+copies), and `bf-tree-store-sim` (`SimStore`, deterministic power-loss and
+64-byte torn-write simulator). `LeafMap`'s thread-local `Scratch` is
+4 KiB-aligned so `load_base`, `write_back`, `discard`, and `write_through`
+(`write_batch`) perform zero steady-state heap allocations.
 
 - A store is a sequence of fixed-size pages addressed by `PageNumber`, a
   position that is distinct from `LeafId`. The tree maps leaves to page

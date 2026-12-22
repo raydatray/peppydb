@@ -70,7 +70,7 @@ impl Latencies {
 fn write_store(path: &PathBuf, config: TreeConfig, leaves: u64) -> u64 {
     let superblock = Superblock::from(&config);
     let mut file = BufWriter::with_capacity(16 << 20, File::create(path).unwrap());
-    let mut block = vec![0; bf_tree_store::COPY_BYTES];
+    let mut block = vec![0; bf_tree_store::SUPERBLOCK_BYTES];
     superblock.encode(&Default::default(), &mut block).unwrap();
     file.write_all(&block).unwrap();
     file.write_all(&block).unwrap();
