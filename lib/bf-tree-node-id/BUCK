@@ -4,7 +4,7 @@ peppy_rust_library(
     name = "bf-tree-node-id",
     visibility = [
         "//lib/bf-tree-circular-buffer:",
-        "//lib/bf-tree-inner:",
+        "//lib/bf-tree-inner-node:",
         "//lib/bf-tree-mini-page:",
         "//lib/bf-tree-page:",
         "//lib/bf-tree-store:",

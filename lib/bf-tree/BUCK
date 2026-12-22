@@ -6,7 +6,7 @@ peppy_rust_library(
     name = "bf-tree",
     deps = [
         "//lib/bf-tree-circular-buffer:bf-tree-circular-buffer",
-        "//lib/bf-tree-inner:bf-tree-inner",
+        "//lib/bf-tree-inner-node:bf-tree-inner-node",
         "//lib/bf-tree-mini-page:bf-tree-mini-page",
         "//lib/bf-tree-node-id:bf-tree-node-id",
         "//lib/bf-tree-page:bf-tree-page",
@@ -31,7 +31,7 @@ peppy_rust_library(
         "sim": {
             "deps": [
                 "//lib/bf-tree-circular-buffer:bf-tree-circular-buffer",
-                "//lib/bf-tree-inner:bf-tree-inner",
+                "//lib/bf-tree-inner-node:bf-tree-inner-node",
                 "//lib/bf-tree-mini-page:bf-tree-mini-page",
                 "//lib/bf-tree-node-id:bf-tree-node-id",
                 "//lib/bf-tree-page:bf-tree-page",

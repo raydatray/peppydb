@@ -9,7 +9,7 @@ peppy_rust_library(
         "//third-party/rust:zerocopy",
     ],
     visibility = [
-        "//lib/bf-tree-inner:",
+        "//lib/bf-tree-inner-node:",
         "//lib/bf-tree-mini-page:",
         "//lib/bf-tree-store:",
         "//lib/bf-tree:",

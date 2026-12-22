@@ -31,7 +31,7 @@
 //! ```
 
 use bf_tree_circular_buffer::CircularBuffer;
-use bf_tree_inner::{HEADER_BYTES, InnerNode, entry_size};
+use bf_tree_inner_node::{HEADER_BYTES, InnerNode, entry_size};
 use bf_tree_mini_page::SizeClasses;
 use bf_tree_node_id::ChildRef;
 use bf_tree_page::{Fence, Fences, Page};
@@ -40,7 +40,7 @@ use bf_tree_sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 // Types from the internal crates that appear in this crate's public API, so
 // that callers need no other dependency. Other items stay internal.
-pub use bf_tree_inner::InnerError;
+pub use bf_tree_inner_node::InnerError;
 pub use bf_tree_node_id::LeafId;
 pub use bf_tree_page::PageError;
 pub use bf_tree_store::{PageNumber, PageStore, State, StoreError, Superblock};

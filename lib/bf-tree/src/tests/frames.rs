@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::concurrent::with_watchdog;
 use crate::frames::{Frames, Image, Retry};
-use bf_tree_inner::InnerNode;
+use bf_tree_inner_node::InnerNode;
 use bf_tree_node_id::{ChildRef, LeafId};
 
 const CAPACITY: usize = 128;
