@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Generate rust-project.json from Buck2 with deduplicated workspace crates.
+
+Usage: tools/gen-rust-project [TARGETS...]
+
+Defaults to //bin/... //lib/... //proto/...
+
+`peppy_rust_library` defines separate Buck2 targets (base library, `-unittest`,
+and optional feature variants) that share the same `src/lib.rs`. `rust-project
+develop` emits all of them as separate entries in `crates[]`, which causes
+rust-analyzer to attach a file to a leaf `-unittest` crate with zero reverse
+dependencies and breaks cross-crate Find All References. This script merges
+each workspace `root_module`'s `cfg` flags and `deps` into its canonical base
+library crate and remaps all crate indices so every workspace crate has a
+single ID.
+"""
+
+from collections import defaultdict
+import json
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_TARGETS = ["//bin/...", "//lib/...", "//proto/..."]
+
+
+def rank(crates, idx):
+    label = crates[idx].get("build", {}).get("label", "")
+    target = label.split(":")[-1]
+    if target.endswith("-unittest"):
+        return (2, len(target))
+    if target.endswith(("-sim", "-fault-injection")):
+        return (1, len(target))
+    return (0, len(target))
+
+
+def deduplicate(data):
+    crates = data["crates"]
+    by_root = defaultdict(list)
+    for idx, crate in enumerate(crates):
+        if crate.get("is_workspace_member"):
+            by_root[crate["root_module"]].append(idx)
+
+    old_to_canon = {}
+    for idxs in by_root.values():
+        canon = min(idxs, key=lambda i: rank(crates, i))
+        for i in idxs:
+            old_to_canon[i] = canon
+
+    for idxs in by_root.values():
+        canon = old_to_canon[idxs[0]]
+        target = crates[canon]
+        cfgs = list(target.get("cfg", []))
+        seen_cfg = set(cfgs)
+        dep_by_name = {dep["name"]: dep["crate"] for dep in target.get("deps", [])}
+        for i in idxs:
+            if i == canon:
+                continue
+            other = crates[i]
+            for flag in other.get("cfg", []):
+                if flag not in seen_cfg:
+                    seen_cfg.add(flag)
+                    cfgs.append(flag)
+            for dep in other.get("deps", []):
+                dep_by_name.setdefault(dep["name"], dep["crate"])
+        target["cfg"] = cfgs
+        target["deps"] = [{"crate": cid, "name": name} for name, cid in dep_by_name.items()]
+
+    kept = [i for i in range(len(crates)) if old_to_canon.get(i, i) == i]
+    old_to_new = {old: new for new, old in enumerate(kept)}
+
+    def remap(idx):
+        return old_to_new[old_to_canon.get(idx, idx)]
+
+    new_crates = []
+    for old_idx in kept:
+        crate = crates[old_idx]
+        seen = set()
+        remapped_deps = []
+        for dep in crate.get("deps", []):
+            dst = remap(dep["crate"])
+            if dst == old_to_new[old_idx]:
+                continue
+            key = (dep["name"], dst)
+            if key not in seen:
+                seen.add(key)
+                remapped_deps.append({"crate": dst, "name": dep["name"]})
+        crate["deps"] = remapped_deps
+        new_crates.append(crate)
+
+    data["crates"] = new_crates
+    return len(crates), len(new_crates), len(by_root)
+
+
+def main():
+    targets = sys.argv[1:] or DEFAULT_TARGETS
+    out = ROOT / "rust-project.json"
+    cmd = [
+        str(ROOT / "tools" / "rust-project"),
+        "develop",
+        "--buck2-command",
+        str(ROOT / "tools" / "buck2"),
+        "--prefer-rustup-managed-toolchain",
+        "--pretty",
+        "--out",
+        str(out),
+        *targets,
+    ]
+    subprocess.run(cmd, cwd=ROOT, check=True)
+
+    data = json.loads(out.read_text())
+    before, after, ws = deduplicate(data)
+    out.write_text(json.dumps(data, indent=2) + "\n")
+    print(f"gen-rust-project: wrote {out.name} ({before} -> {after} crates, {ws} workspace crates)")
+
+
+if __name__ == "__main__":
+    main()
