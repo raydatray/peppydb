@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bf_tree_store::{
-    COPY_BYTES, DIRECT_ALIGN, PAGES_OFFSET, PageNumber, PageStore, State, StoreError, Superblock,
-    check_buffer, check_commit_order,
+    DIRECT_ALIGN, PAGES_OFFSET, PageNumber, PageStore, SUPERBLOCK_BYTES, State, StoreError,
+    Superblock, check_buffer, check_commit_order,
 };
 use bf_tree_sync::{Mutex, Table};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -32,7 +32,7 @@ pub enum Io {
 #[repr(C, align(4096))]
 struct AlignedBlock([u8; DIRECT_ALIGN]);
 
-const _: () = assert!(COPY_BYTES == DIRECT_ALIGN);
+const _: () = assert!(SUPERBLOCK_BYTES == DIRECT_ALIGN);
 
 fn check_aligned(io: Io, buf: &[u8]) -> Result<(), StoreError> {
     if io == Io::Direct
@@ -41,11 +41,10 @@ fn check_aligned(io: Io, buf: &[u8]) -> Result<(), StoreError> {
     {
         return Err(StoreError::DirectIo("buffer is not 4096-byte aligned"));
     }
+
     Ok(())
 }
 
-/// Open `path` for `io`. Direct I/O is Linux only, and requires a page size
-/// that is a multiple of 4096 bytes.
 fn open_file(options: &mut OpenOptions, path: &Path, io: Io) -> io::Result<File> {
     if io == Io::Direct {
         #[cfg(target_os = "linux")]
@@ -54,6 +53,7 @@ fn open_file(options: &mut OpenOptions, path: &Path, io: Io) -> io::Result<File>
             options.custom_flags(libc::O_DIRECT);
         }
     }
+
     options.open(path)
 }
 
@@ -62,12 +62,14 @@ fn check_direct(io: Io, page_size: usize) -> Result<(), StoreError> {
         if !cfg!(target_os = "linux") {
             return Err(StoreError::DirectIo("direct I/O requires Linux"));
         }
+
         if page_size == 0 || !page_size.is_multiple_of(DIRECT_ALIGN) {
             return Err(StoreError::DirectIo(
                 "direct I/O requires a multiple of 4096-byte pages",
             ));
         }
     }
+
     Ok(())
 }
 
@@ -115,6 +117,8 @@ impl FileStore {
     }
 
     /// [`FileStore::create`] with a chosen I/O mode.
+    ///
+    /// Modeled by `Init` in `bf-tree-store/spec/SuperblockCommit.tla`.
     pub fn create_with(
         path: impl AsRef<Path>,
         superblock: Superblock,
@@ -134,7 +138,7 @@ impl FileStore {
         .map_err(|error| io_error("create", error))?;
 
         for copy in 0..2 {
-            file.write_all_at(block.as_bytes(), copy * COPY_BYTES as u64)
+            file.write_all_at(block.as_bytes(), copy * SUPERBLOCK_BYTES as u64)
                 .map_err(|error| io_error("write superblock", error))?;
         }
 
@@ -159,6 +163,8 @@ impl FileStore {
 
     /// [`FileStore::open`] with a chosen I/O mode. A file written in one mode
     /// opens in the other: the format does not depend on it.
+    ///
+    /// Modeled by `Reopen` in `bf-tree-store/spec/SuperblockCommit.tla`.
     pub fn open_with(path: impl AsRef<Path>, io: Io) -> Result<Self, StoreError> {
         // The page size is checked once the superblock is read.
         check_direct(io, DIRECT_ALIGN)?;
@@ -319,6 +325,7 @@ impl PageStore for FileStore {
             .map_err(|error| io_error("read run", error))
     }
 
+    /// Modeled by `WritePage` in `bf-tree-store/spec/SuperblockCommit.tla`.
     fn write(&self, page_number: PageNumber, buf: &[u8]) -> Result<(), StoreError> {
         let (index, freed) = self.page(page_number)?;
 
@@ -334,12 +341,15 @@ impl PageStore for FileStore {
             .map_err(|error| io_error("write", error))
     }
 
+    /// Modeled by `SyncPages` in `bf-tree-store/spec/SuperblockCommit.tla`.
     fn sync(&self) -> Result<(), StoreError> {
         self.file
             .sync_data()
             .map_err(|error| io_error("sync", error))
     }
 
+    /// Modeled by `WriteSuperblock` and `SyncSuperblock` in
+    /// `bf-tree-store/spec/SuperblockCommit.tla`.
     fn commit(&self, state: &State) -> Result<(), StoreError> {
         let _commit = self.commit.lock();
         check_commit_order(&self.state(), state)?;
@@ -349,7 +359,7 @@ impl PageStore for FileStore {
 
         let copy = state.checkpoint_id % 2;
         self.file
-            .write_all_at(block.as_bytes(), copy * COPY_BYTES as u64)
+            .write_all_at(block.as_bytes(), copy * SUPERBLOCK_BYTES as u64)
             .map_err(|error| io_error("commit", error))?;
 
         self.file

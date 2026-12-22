@@ -21,7 +21,7 @@ fn state(checkpoint_id: u64) -> State {
 }
 
 fn copy(state: &State) -> Vec<u8> {
-    let mut block = vec![0; COPY_BYTES];
+    let mut block = vec![0; SUPERBLOCK_BYTES];
     superblock(PAGE).encode(state, &mut block).unwrap();
     block
 }
@@ -35,7 +35,7 @@ fn create_writes_both_superblock_copies_and_refuses_to_clobber() {
     assert_eq!(fs::metadata(&path).unwrap().len(), PAGES_OFFSET);
 
     let bytes = fs::read(&path).unwrap();
-    for block in bytes.chunks(COPY_BYTES) {
+    for block in bytes.chunks(SUPERBLOCK_BYTES) {
         assert_eq!(
             Superblock::decode(block),
             Ok((superblock(PAGE), State::default()))
@@ -105,8 +105,11 @@ fn commits_alternate_copies_and_survive_reopen() {
         store.commit(&state(id)).unwrap();
         assert_eq!(store.state(), state(id));
         let bytes = fs::read(&path).unwrap();
-        let written = (id % 2) as usize * COPY_BYTES;
-        assert_eq!(&bytes[written..written + COPY_BYTES], copy(&state(id)));
+        let written = (id % 2) as usize * SUPERBLOCK_BYTES;
+        assert_eq!(
+            &bytes[written..written + SUPERBLOCK_BYTES],
+            copy(&state(id))
+        );
     }
     drop(store);
     assert_eq!(FileStore::open(&path).unwrap().state(), state(3));
@@ -123,9 +126,13 @@ fn a_torn_commit_reopens_at_the_previous_state() {
     let clean = fs::read(&path).unwrap();
     let mut half = copy(&state(2));
     half[28..].fill(0);
-    for torn in [vec![0x5a; COPY_BYTES], vec![0; COPY_BYTES], half] {
+    for torn in [
+        vec![0x5a; SUPERBLOCK_BYTES],
+        vec![0; SUPERBLOCK_BYTES],
+        half,
+    ] {
         let mut bytes = clean.clone();
-        bytes[..COPY_BYTES].copy_from_slice(&torn);
+        bytes[..SUPERBLOCK_BYTES].copy_from_slice(&torn);
         fs::write(&path, &bytes).unwrap();
         assert_eq!(FileStore::open(&path).unwrap().state(), state(1));
     }
@@ -138,7 +145,7 @@ fn a_zeroed_first_copy_opens_from_the_second_without_probing() {
     store.alloc().unwrap();
     drop(store);
     let mut bytes = fs::read(&path).unwrap();
-    bytes[..COPY_BYTES].fill(0);
+    bytes[..SUPERBLOCK_BYTES].fill(0);
     fs::write(&path, &bytes).unwrap();
     let store = FileStore::open(&path).unwrap();
     assert_eq!(*store.superblock(), superblock(PAGE));
@@ -176,7 +183,7 @@ fn foreign_superblocks_are_rejected() {
     fs::write(&path, vec![b'x'; AREA]).unwrap();
     assert_eq!(FileStore::open(&path).err(), Some(StoreError::NoSuperblock));
 
-    let mut other = vec![0; COPY_BYTES];
+    let mut other = vec![0; SUPERBLOCK_BYTES];
     Superblock {
         max_key_len: 9,
         ..superblock(PAGE)

@@ -106,10 +106,10 @@ fn a_store_file_image_parses() {
         store.commit(&state(1)).unwrap();
         store.crash(1)
     };
-    let mut file = vec![0; 2 * COPY_BYTES];
+    let mut file = vec![0; 2 * SUPERBLOCK_BYTES];
     image
         .superblock
-        .encode(&image.state, &mut file[..COPY_BYTES])
+        .encode(&image.state, &mut file[..SUPERBLOCK_BYTES])
         .unwrap();
     file.extend(&image.pages[0]);
     assert_eq!(SimImage::from_file(&file), Ok(image));
@@ -118,7 +118,7 @@ fn a_store_file_image_parses() {
         Err(StoreError::TruncatedFile)
     );
     assert_eq!(
-        SimImage::from_file(&vec![0; 2 * COPY_BYTES]),
+        SimImage::from_file(&vec![0; 2 * SUPERBLOCK_BYTES]),
         Err(StoreError::NoSuperblock)
     );
 }

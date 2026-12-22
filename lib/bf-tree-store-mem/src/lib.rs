@@ -44,7 +44,6 @@ pub struct MemStore {
 #[derive(Debug, Default)]
 struct MemPage {
     bytes: Mutex<Box<[u8]>>,
-    /// Whether the page is on the free list.
     freed: AtomicBool,
 }
 

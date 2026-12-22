@@ -1,5 +1,5 @@
-//! The superblock codec: configuration and committed state in one
-//! checksummed copy (superblock version 2, plan 0017).
+//! Superblock codec: configuration and committed checkpoint state in one
+//! CRC32C-protected 4096-byte copy.
 
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -12,9 +12,9 @@ pub const MAGIC: [u8; 8] = *b"PEPPYBF\0";
 /// The only superblock layout this crate reads and writes.
 pub const VERSION: u32 = 2;
 /// Bytes of one superblock copy, whatever the page size.
-pub const COPY_BYTES: usize = 4096;
+pub const SUPERBLOCK_BYTES: usize = 4096;
 /// Byte offset of page number 0: after two superblock copies.
-pub const PAGES_OFFSET: u64 = 2 * COPY_BYTES as u64;
+pub const PAGES_OFFSET: u64 = 2 * SUPERBLOCK_BYTES as u64;
 
 /// The store's self-description: page size and the tree configuration that
 /// every stored page was written under.
@@ -31,8 +31,8 @@ pub struct Superblock {
     pub max_value_len: usize,
 }
 
-/// The committed checkpoint the store's pages reflect. All zero for a new
-/// store. Plan 0018 gives `applied_seq` and `write_seq` their meaning.
+/// Committed checkpoint watermark reflected by the store's durable pages.
+/// All fields are zero for a fresh store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub checkpoint_id: u64,
@@ -60,6 +60,7 @@ struct EncodedSuperblock {
 /// Encoded bytes of one copy, before the zero padding.
 pub(crate) const ENCODED_BYTES: usize = size_of::<EncodedSuperblock>();
 const _: () = assert!(ENCODED_BYTES == 56);
+
 const CRC_START: usize = ENCODED_BYTES - 4;
 
 impl Superblock {
@@ -94,6 +95,7 @@ impl Superblock {
         }
 
         block.fill(0);
+
         let mut encoded = EncodedSuperblock {
             magic: MAGIC,
             version: U32::new(VERSION),
@@ -109,6 +111,7 @@ impl Superblock {
         encoded
             .crc
             .set(crc32c::crc32c(&encoded.as_bytes()[..CRC_START]));
+
         block[..ENCODED_BYTES].copy_from_slice(encoded.as_bytes());
 
         Ok(())
@@ -120,7 +123,6 @@ impl Superblock {
     pub fn decode(block: &[u8]) -> Result<(Self, State), StoreError> {
         let (encoded, _) = EncodedSuperblock::ref_from_prefix(block)
             .map_err(|_| StoreError::InvalidSuperblock("too short"))?;
-
         if encoded.magic != MAGIC {
             return Err(StoreError::InvalidSuperblock("bad magic"));
         }
@@ -138,6 +140,7 @@ impl Superblock {
             max_value_len: encoded.max_value_len.get() as usize,
         };
         superblock.validate()?;
+
         let state = State {
             checkpoint_id: encoded.checkpoint_id.get(),
             applied_seq: encoded.applied_seq.get(),
@@ -151,16 +154,22 @@ impl Superblock {
     /// is skipped, because a commit may have torn it. Two intact copies must
     /// describe the same configuration, because a commit never changes it;
     /// the copy with the higher checkpoint id wins.
+    ///
+    /// Modeled by `SelectedId` in `spec/SuperblockCommit.tla`.
     pub fn select(copy0: &[u8], copy1: &[u8]) -> Result<(Self, State), StoreError> {
         match (Self::decode(copy0), Self::decode(copy1)) {
-            (Ok(a), Ok(b)) if a.0 != b.0 => Err(StoreError::InvalidSuperblock(
+            (Ok((sb0, _)), Ok((sb1, _))) if sb0 != sb1 => Err(StoreError::InvalidSuperblock(
                 "superblock copies disagree on the configuration",
             )),
-            (Ok(a), Ok(b)) => Ok(if b.1.checkpoint_id > a.1.checkpoint_id {
-                b
-            } else {
-                a
-            }),
+            (Ok((sb, st0)), Ok((_, st1))) => {
+                let state = if st1.checkpoint_id > st0.checkpoint_id {
+                    st1
+                } else {
+                    st0
+                };
+
+                Ok((sb, state))
+            }
             (Ok(one), Err(_)) | (Err(_), Ok(one)) => Ok(one),
             (Err(_), Err(_)) => Err(StoreError::NoSuperblock),
         }

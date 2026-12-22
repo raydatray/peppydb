@@ -1,4 +1,5 @@
 use super::*;
+use crate::superblock::ENCODED_BYTES;
 
 fn state(checkpoint_id: u64) -> State {
     State {
@@ -9,7 +10,7 @@ fn state(checkpoint_id: u64) -> State {
 }
 
 fn copy(superblock: Superblock, state: State) -> Vec<u8> {
-    let mut block = vec![0xa5; COPY_BYTES];
+    let mut block = vec![0xa5; SUPERBLOCK_BYTES];
     superblock.encode(&state, &mut block).unwrap();
     block
 }
@@ -85,7 +86,7 @@ fn encode_needs_room_and_a_valid_configuration() {
             actual: ENCODED_BYTES - 1,
         })
     );
-    let mut block = vec![0; COPY_BYTES];
+    let mut block = vec![0; SUPERBLOCK_BYTES];
     let odd = Superblock {
         page_size: 100,
         ..superblock(128)
@@ -124,7 +125,7 @@ fn select_falls_back_when_either_copy_is_torn() {
     let (older, newer) = (copy(config, state(4)), copy(config, state(5)));
     let mut flipped = newer.clone();
     flipped[30] ^= 0x04;
-    let zeroed = vec![0; COPY_BYTES];
+    let zeroed = vec![0; SUPERBLOCK_BYTES];
     let mut truncated = newer.clone();
     truncated[ENCODED_BYTES / 2..].fill(0);
     for torn in [&flipped, &zeroed, &truncated] {
