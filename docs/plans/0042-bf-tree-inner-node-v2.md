@@ -1,6 +1,6 @@
 # 0042: Rename and simplify `bf-tree-inner-node`
 
-**Status:** In Progress
+**Status:** Completed
 
 **Design references:** [BF-Tree inner nodes](../design/bf-tree-inner-nodes.md)
 **Follow-up plan:** [0043: Persisted dirty inner nodes and shadow-paged ID tables](./0043-bf-tree-inner-persistence.md)
@@ -24,7 +24,8 @@ for `bf-tree-circular-buffer`, `bf-tree-page`, `bf-tree-mini-page`, and
   persistence ([Plan 0043](./0043-bf-tree-inner-persistence.md)) can validate
   `InnerNode` bytes loaded from disk without duplicating layout knowledge.
 - Consolidate the 5 small source files (`lib`, `layout`, `read`, `write`,
-  `split`) into `src/lib.rs` (~580 LOC) and tests into `src/tests/{mod,model}.rs`.
+  `split`) into `src/lib.rs` + `src/layout.rs` (matching `bf-tree-page`) and
+  tests into `src/tests/{mod,model}.rs`.
 - Add `docs/design/assets/inner-node-layout.excalidraw.svg` and refresh
   `docs/design/bf-tree-inner-nodes.md`.
 
@@ -34,7 +35,7 @@ for `bf-tree-circular-buffer`, `bf-tree-page`, `bf-tree-mini-page`, and
   - API cleanup (`replace_child`, `InvalidChildIndex`, `free_bytes` removed;
     `InnerNode::validate` added).
   - Direct `right_storage` initialization in `split_with_insert`.
-  - Source and test consolidation (`src/lib.rs`, `src/tests/{mod,model}.rs`).
+  - Source and test consolidation (`src/{lib,layout}.rs`, `src/tests/{mod,model}.rs`).
   - Design doc refresh + `.excalidraw.svg` memory layout diagram.
 - **Out of scope:**
   - Extracting OLC (`frames.rs` + `inner.rs`) out of `bf-tree` into a separate
@@ -82,17 +83,17 @@ impl InnerNode {
     pub fn capacity(&self) -> usize;
     pub fn first_child(&self) -> ChildRef;
     pub fn child_at(&self, index: usize) -> Option<ChildRef>;
-    pub fn route(&self, key: &[u8]) -> Route;
+    pub fn route(&self, key: &[u8]) -> ChildRef;
     pub fn iter(&self) -> Iter<'_>;
 
     // Writers
     pub fn try_insert(&mut self, key: &[u8], right: ChildRef) -> Result<(), InnerError>;
-    pub fn split_with_insert<'r>(
+    pub fn split_with_insert(
         &mut self,
-        right_storage: &'r mut [u8],
+        right_storage: &mut [u8],
         key: &[u8],
         right_child: ChildRef,
-    ) -> Result<InnerSplit<'r>, InnerError>;
+    ) -> Result<Vec<u8>, InnerError>;
 }
 ```
 
@@ -177,9 +178,23 @@ full-node `memcpy`.
 - [x] `[1/4][bf-tree-inner-node-v2][plan] draft inner-node rename and cleanup plan`
 - [x] `[2/4][bf-tree-inner-node-v2][rename] rename bf-tree-inner to bf-tree-inner-node`
 - [x] `[3/4][bf-tree-inner-node-v2][cleanup] simplify API, add validate, avoid split copy, and consolidate`
-- [ ] `[4/4][bf-tree-inner-node-v2][docs] add layout diagram, refresh docs, and finalize plan`
-- [ ] Complete verification and update design docs.
+- [x] `[4/4][bf-tree-inner-node-v2][docs] add layout diagram, refresh docs, and finalize plan`
+- [x] Complete verification and update design docs.
 
 ## Discoveries and plan changes
 
-*(To be updated during implementation.)*
+- **`InnerNode::validate` zero-allocation partition check:** `validate` checks
+  exact non-overlapping payload partitioning (`payload_start..capacity`) using
+  a fixed stack array `[(u16, u16); 255]` (`MAX_SLOTS = (4096 - 16) / 16`),
+  enforcing both non-overlap and exact `remaining_size` consistency without
+  heap allocation. It also checks zero padding in `Slot.inline_key` so
+  `inline_word` integer comparisons always match `KeyRef::cmp_bytes`.
+- **Verification outcomes:**
+  - `tools/fmt.sh`: clean.
+  - `tools/clippy.sh`: 48 targets clean (`bf-tree-inner-node` stays `0 unsafe`).
+  - `tools/autocargo --check`: 23 files up to date.
+  - Affected `buck2 uquery` `rdeps` suite (15 targets across
+    `bf-tree-inner-node`, `bf-tree`, `engine`, `server-raft`, `server`,
+    `lincheck`): 14 passed on the parallel run; `//lib/lincheck:lincheck-test`
+    hit a transient leader-transfer timing flake under full-suite CPU load and
+    passed on immediate re-run (`10.4s`).

@@ -60,7 +60,7 @@ named after the component (`bf-tree`), and internal crates named
 flowchart BT
     nid[bf-tree-node-id]
     page[bf-tree-page]
-    inner[bf-tree-inner] --> nid & page
+    inner[bf-tree-inner-node] --> nid & page
     store[bf-tree-store] --> nid & page
     tree["bf-tree (entry crate)"] --> inner & store & nid & page
 ```
