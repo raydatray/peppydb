@@ -176,7 +176,7 @@ full-node `memcpy`.
 - [x] Agree on the design and commit stack with the user.
 - [x] `[1/4][bf-tree-inner-node-v2][plan] draft inner-node rename and cleanup plan`
 - [x] `[2/4][bf-tree-inner-node-v2][rename] rename bf-tree-inner to bf-tree-inner-node`
-- [ ] `[3/4][bf-tree-inner-node-v2][cleanup] simplify API, add validate, avoid split copy, and consolidate`
+- [x] `[3/4][bf-tree-inner-node-v2][cleanup] simplify API, add validate, avoid split copy, and consolidate`
 - [ ] `[4/4][bf-tree-inner-node-v2][docs] add layout diagram, refresh docs, and finalize plan`
 - [ ] Complete verification and update design docs.
 
