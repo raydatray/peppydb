@@ -19,7 +19,8 @@ fn entry_lock_is_at_most_64_bytes() {
 fn a_new_tree_stores_its_one_leaf_at_once() {
     let tree = Tree::in_memory(config(256, 128, 8, 16)).unwrap();
     assert_eq!(tree.leaf_count(), 1);
-    assert_eq!(tree.leaves.store().page_count(), 1);
+    // Leaf 0 + initial LeafTable chunk.
+    assert_eq!(tree.leaves.store().page_count(), 2);
     let mut stored = stored_pages(&tree);
     let page = Page::validate_bytes(&mut stored[0]).unwrap();
     assert!(page.is_empty());
@@ -53,6 +54,7 @@ fn a_fresh_map_over_the_store_serves_every_leaf() {
         tree.config,
         tree.inner,
         LeafMap::for_config(store, pages, &tree.config).unwrap(),
+        PersistedTables::empty(tree.config.leaf_capacity),
     );
     let key = 7u32.to_be_bytes();
     assert_eq!(tree.get(&key), Ok(Some(b"v".to_vec())));
@@ -91,6 +93,7 @@ fn unknown_and_freed_leaves_are_rejected_without_panicking() {
         tree.config,
         tree.inner,
         LeafMap::for_config(store, [None], &tree.config).unwrap(),
+        PersistedTables::empty(tree.config.leaf_capacity),
     );
     assert_eq!(
         tree.leaves.page_copy(leaf(0)).err(),
@@ -122,6 +125,7 @@ fn corrupt_stored_leaves_are_reported_on_load() {
         config,
         Inner::new(config.inner_capacity, ChildRef::Leaf(id)),
         LeafMap::for_config(Box::new(store), [Some(page_number)], &config).unwrap(),
+        PersistedTables::empty(config.leaf_capacity),
     );
     assert_eq!(
         tree.get(b"a"),
@@ -146,6 +150,7 @@ fn a_split_loads_the_left_leaf_from_the_store() {
         tree.config,
         tree.inner,
         LeafMap::for_config(store, pages, &tree.config).unwrap(),
+        PersistedTables::empty(tree.config.leaf_capacity),
     );
 
     tree.put(&7u32.to_be_bytes(), &[1; 16]).unwrap();
@@ -293,7 +298,8 @@ fn create_checks_the_store_against_the_configuration() {
 
     let store = MemStore::new(Superblock::from(&config)).unwrap();
     let tree = Tree::create(config, Box::new(store)).unwrap();
-    assert_eq!(tree.store().page_count(), 1);
+    // Leaf 0 + initial LeafTable chunk.
+    assert_eq!(tree.store().page_count(), 2);
     assert!(tree.leaves.is_live(leaf(0)));
     assert_eq!(tree.height(), 1);
 }
@@ -303,7 +309,9 @@ fn blind_writes_touch_the_store_only_through_merges() {
     let config = config(256, 128, 8, 16);
     let (store, io) = counting(config);
     let tree = Tree::create(config, store).unwrap();
-    assert_eq!(io.take(), (0, vec![leaf(0)]), "create writes the root");
+    let (reads, writes) = io.take();
+    assert_eq!(reads, 0, "create reads nothing");
+    assert_eq!(writes.len(), 2, "create writes root leaf + LeafTable chunk");
     assert_eq!(io.syncs(), 1, "and commits it");
 
     // A put to a leaf without a mini-page allocates one: no store I/O.
@@ -358,11 +366,15 @@ fn blind_writes_touch_the_store_only_through_merges() {
     let (reads, written) = io.take();
     assert_eq!(reads, merges, "one read per merge");
     let new = tree.leaf_count() - leaves;
-    assert_eq!(written.len(), merges + new, "{written:?}");
-    for (index, id) in written.iter().enumerate() {
+    let leaf_writes = &written[..merges + new];
+    assert!(
+        written.len() > merges + new,
+        "checkpoint also persists dirty inner nodes and ID tables: {written:?}"
+    );
+    for (index, id) in leaf_writes.iter().enumerate() {
         if id.index() >= leaves {
             // A new right leaf is written just before its left leaf.
-            assert!(written[index + 1].index() < leaves, "{written:?}");
+            assert!(leaf_writes[index + 1].index() < leaves, "{leaf_writes:?}");
         }
     }
     assert_eq!(io.syncs(), 2);
@@ -398,7 +410,14 @@ fn blind_writes_touch_the_store_only_through_merges() {
     assert_eq!(io.take(), (1, vec![]), "get the mini-page misses");
 
     tree.checkpoint().unwrap();
-    assert_eq!(io.take(), (1, vec![owner]), "one merge");
+    let (reads, written) = io.take();
+    assert_eq!(reads, 1, "one merge read");
+    assert_eq!(written.first(), Some(&owner), "merged leaf written first");
+    assert_eq!(
+        written.len(),
+        2,
+        "one leaf + one LeafTable chunk (zero inner writes)"
+    );
     assert_eq!(io.syncs(), 4);
     assert_eq!(tree.get(&key3), Ok(None));
     assert_eq!(stored_pages(&tree), copied_pages(&tree));

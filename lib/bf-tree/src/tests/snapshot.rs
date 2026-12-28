@@ -37,15 +37,28 @@ fn a_quiet_snapshot_equals_the_committed_tree() {
     // Uncommitted writes are not in the snapshot.
     tree.put(b"late", b"x").unwrap();
     let mut out = Vec::new();
-    assert_eq!(tree.write_snapshot(&mut out), Ok(committed));
-    let leaves = tree.leaves.page_table().into_iter().flatten().count();
-    assert_eq!(out.len(), 8192 + leaves * 256, "dense: one page per leaf");
+    let snap_state = tree.write_snapshot(&mut out).unwrap();
+    assert_eq!(
+        (
+            snap_state.checkpoint_id,
+            snap_state.applied_seq,
+            snap_state.write_seq,
+            snap_state.root,
+        ),
+        (
+            committed.checkpoint_id,
+            committed.applied_seq,
+            committed.write_seq,
+            committed.root,
+        )
+    );
     let (copy, _dir) = open_snapshot(&out);
-    assert_eq!(copy.committed(), committed);
+    assert_eq!(copy.committed(), snap_state);
     assert_eq!(copy.applied_seq(), committed.applied_seq);
     assert_eq!(copy.get(b"late"), Ok(None));
     assert_eq!(contents(&copy).len(), 300);
     assert_eq!(copy.check_invariants(), Ok(()));
+    assert_eq!(copy.verify_leaves(), Ok(()));
 }
 
 /// During a write storm with a checkpoint thread, a snapshot opens at the
@@ -124,17 +137,18 @@ fn a_pin_defers_frees_until_a_commit_after_it_ends() {
     let mut bytes = tree.leaves.page_copy(id).unwrap();
     let pin = tree.leaves.pin_frees();
     tree.leaves.overwrite(id, &mut bytes).unwrap();
-    let pages = tree.store().page_count();
     tree.checkpoint().unwrap();
-    // The superseded page is still allocated: a new page grows the store.
+    let pages_after_pinned_cp = tree.store().page_count();
+    // Superseded leaf + table pages are still pinned: a new write grows the store.
     tree.leaves.overwrite(id, &mut bytes).unwrap();
-    assert_eq!(tree.store().page_count(), pages + 1);
+    assert_eq!(tree.store().page_count(), pages_after_pinned_cp + 1);
     drop(pin);
     tree.checkpoint().unwrap();
-    // Both replaced pages are free now.
+    let pages_after_unpinned_cp = tree.store().page_count();
+    // The replaced leaf and table pages are free now and reused before growing.
     tree.store().alloc().unwrap();
     tree.store().alloc().unwrap();
-    assert_eq!(tree.store().page_count(), pages + 1);
+    assert_eq!(tree.store().page_count(), pages_after_unpinned_cp);
 }
 
 #[test]
@@ -154,6 +168,48 @@ fn a_failing_output_reports_snapshot_output() {
         Err(TreeError::SnapshotOutput {
             kind: std::io::ErrorKind::BrokenPipe,
             code: None,
+        })
+    );
+}
+
+/// A replica checks a leaf only when it reads it, so a snapshot must not copy
+/// a damaged page.
+#[test]
+fn a_snapshot_of_a_damaged_store_fails() {
+    let build = || {
+        let tree = Tree::in_memory(small()).unwrap();
+        for i in 0..400u32 {
+            tree.put(&i.to_be_bytes(), b"value").unwrap();
+        }
+        tree.checkpoint().unwrap();
+        tree
+    };
+    let damage = |tree: &Tree, page_number: PageNumber| {
+        let mut bytes = vec![0; tree.store().page_size()];
+        tree.store().read(page_number, &mut bytes).unwrap();
+        bytes[60] ^= 1;
+        tree.store().write(page_number, &bytes).unwrap();
+    };
+
+    let tree = build();
+    let id = LeafId::new(1).unwrap();
+    damage(&tree, tree.leaves.page_of(id).unwrap());
+    assert_eq!(
+        tree.write_snapshot(&mut Vec::new()),
+        Err(TreeError::CorruptLeaf {
+            id,
+            reason: "checksum mismatch",
+        })
+    );
+
+    let tree = build();
+    let page_number = tree.checkpointing.lock().inner_pages[0].unwrap();
+    damage(&tree, page_number);
+    assert_eq!(
+        tree.write_snapshot(&mut Vec::new()),
+        Err(TreeError::CorruptPage {
+            page_number,
+            reason: "inner node checksum mismatch",
         })
     );
 }

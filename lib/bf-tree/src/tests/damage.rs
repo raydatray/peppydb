@@ -51,11 +51,10 @@ fn key_in(tree: &Tree, id: LeafId) -> Vec<u8> {
 }
 
 #[test]
-fn a_flipped_byte_fails_the_load_and_the_open() {
+fn a_flipped_byte_fails_the_load_and_verify_leaves() {
     for file in [false, true] {
         let (tree, _dir) = flushed(file);
         let victim = leaf(1);
-        let page_number = tree.leaves.page_of(victim).unwrap();
         let key = key_in(&tree, victim);
         damage(&tree, victim, |bytes| bytes[100] ^= 0x01);
         assert_eq!(
@@ -68,10 +67,12 @@ fn a_flipped_byte_fails_the_load_and_the_open() {
         );
         // Other leaves still answer.
         assert!(tree.get(&key_in(&tree, leaf(0))).unwrap().is_some());
+        // Open skips leaf reads; verify_leaves and reads catch the corruption.
+        let reopened = Tree::open(tree.into_store()).unwrap();
         assert_eq!(
-            Tree::open(tree.into_store()).err(),
-            Some(TreeError::CorruptPage {
-                page_number,
+            reopened.verify_leaves().err(),
+            Some(TreeError::CorruptLeaf {
+                id: victim,
                 reason: "checksum mismatch",
             }),
             "file {file}"
@@ -92,38 +93,44 @@ fn a_page_naming_another_leaf_fails_the_load() {
                 reason: "names another leaf",
             })
         );
-        // On open, leaf 3 is then claimed twice.
+        let reopened = Tree::open(tree.into_store()).unwrap();
         assert_eq!(
-            Tree::open(tree.into_store()).err(),
-            Some(TreeError::InconsistentLeaves(
-                "two stored pages name the same leaf"
-            ))
+            reopened.verify_leaves().err(),
+            Some(TreeError::CorruptLeaf {
+                id: leaf(2),
+                reason: "names another leaf",
+            })
         );
     }
 }
 
 #[test]
-fn a_stored_page_without_a_leaf_or_with_a_huge_leaf_id_fails_the_open() {
+fn a_stored_page_without_a_leaf_or_with_a_huge_leaf_id_fails_verify_leaves() {
     let (tree, _dir) = flushed(false);
     damage(&tree, leaf(1), |bytes| {
         bytes[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
         reseal_raw(bytes);
     });
+    let reopened = Tree::open(tree.into_store()).unwrap();
     assert_eq!(
-        Tree::open(tree.into_store()).err(),
-        Some(TreeError::InconsistentLeaves("a stored page names no leaf"))
+        reopened.verify_leaves().err(),
+        Some(TreeError::CorruptLeaf {
+            id: leaf(1),
+            reason: "names another leaf",
+        })
     );
 
     let (tree, _dir) = flushed(false);
-    // The largest ID a stamp holds: open rejects it before sizing tables.
     damage(&tree, leaf(1), |bytes| {
         stamp(bytes, u64::from(u32::MAX) - 1)
     });
+    let reopened = Tree::open(tree.into_store()).unwrap();
     assert_eq!(
-        Tree::open(tree.into_store()).err(),
-        Some(TreeError::InconsistentLeaves(
-            "a stored page names an implausibly large leaf ID"
-        ))
+        reopened.verify_leaves().err(),
+        Some(TreeError::CorruptLeaf {
+            id: leaf(1),
+            reason: "names another leaf",
+        })
     );
 }
 
@@ -148,8 +155,16 @@ fn holes_stay_unused_and_zero_pages_are_reused_after_open() {
         let tree = Tree::open(store).unwrap();
         assert_eq!(tree.leaf_count(), leaves - 1, "the trailing hole is gone");
         assert_eq!(tree.check_invariants(), Ok(()));
-        assert_eq!(tree.store().alloc().unwrap(), zero, "the zero page is free");
-        assert_eq!(tree.store().page_count(), pages);
+        // The zero page is back on the free list (alloc reuses before growing).
+        let mut reclaimed = Vec::new();
+        while tree.store().page_count() == pages {
+            let p = tree.store().alloc().unwrap();
+            if p.raw() >= pages {
+                break;
+            }
+            reclaimed.push(p);
+        }
+        assert!(reclaimed.contains(&zero), "the zero page is free");
         // New leaves get IDs after every existing one.
         let fresh = tree.leaves.alloc().unwrap();
         assert_eq!(fresh.id().index(), tree.leaves.len() - 1);

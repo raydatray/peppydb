@@ -88,33 +88,28 @@ impl Inner {
         unpack(self.root.load(Ordering::Acquire))
     }
 
-    #[allow(dead_code)]
     pub(super) fn root_raw(&self) -> u64 {
         self.root.load(Ordering::Acquire)
     }
 
-    #[allow(dead_code)]
     pub(super) fn unpack_root(word: u64) -> ChildRef {
         unpack(word)
     }
 
-    #[allow(dead_code)]
     pub(super) fn load_frame(&self, image: Arc<Image>) -> InnerId {
         self.frames.alloc_persisted(image)
     }
 
-    #[allow(dead_code)]
     pub(super) fn dirty_frames(&self) -> Vec<(InnerId, u64, Arc<Image>)> {
         self.frames.dirty_snapshots()
     }
 
-    #[allow(dead_code)]
     pub(super) fn mark_persisted(&self, id: InnerId, version: u64) {
         self.frames.mark_persisted(id, version);
     }
 
-    /// Replace the root while no other thread uses the tree: open, and test
-    /// fixtures.
+    /// Replace the root in test fixtures.
+    #[cfg(test)]
     pub(super) fn set_root(&self, root: ChildRef) {
         self.root.store(pack(root), Ordering::Release);
     }

@@ -98,15 +98,12 @@ fn failing_both(config: TreeConfig) -> (Tree, Arc<AtomicBool>, Arc<AtomicBool>) 
 #[test]
 fn create_commits_an_empty_tree() {
     let tree = Tree::in_memory(small()).unwrap();
-    assert_eq!(
-        tree.store().state(),
-        State {
-            checkpoint_id: 1,
-            applied_seq: 0,
-            write_seq: 1,
-            ..State::default()
-        }
-    );
+    let state = tree.store().state();
+    assert_eq!(state.checkpoint_id, 1);
+    assert_eq!(state.applied_seq, 0);
+    assert_eq!(state.write_seq, 1);
+    assert_eq!(state.inner_table_root, None);
+    assert!(state.leaf_table_root.is_some());
     let tree = Tree::open(tree.into_store()).unwrap();
     assert_eq!(tree.iter().count(), 0);
 }
@@ -125,7 +122,7 @@ fn flush_commits_the_write_watermark() {
 }
 
 #[test]
-fn a_page_written_after_the_commit_is_erased_on_open() {
+fn a_page_written_after_the_commit_is_reclaimed_on_open() {
     let tree = Tree::in_memory(small()).unwrap();
     tree.put(&key(1), b"committed").unwrap();
     tree.checkpoint().unwrap();
@@ -138,14 +135,19 @@ fn a_page_written_after_the_commit_is_erased_on_open() {
     drop(leaf);
     tree.leaves.overwrite(id, &mut bytes).unwrap();
     let late = tree.leaves.page_of(id).unwrap();
+    let page_count = tree.store().page_count();
     let tree = Tree::open(tree.into_store()).unwrap();
     assert_eq!(tree.get(&key(1)), Ok(Some(b"committed".to_vec())));
-    let mut erased = vec![1; 256];
-    tree.store().read(late, &mut erased).unwrap();
-    assert!(
-        erased.iter().all(|&byte| byte == 0),
-        "the late page is zeroed"
-    );
+    // The uncommitted page was returned to the free list (reused before growing).
+    let mut reclaimed = Vec::new();
+    while tree.store().page_count() == page_count {
+        let p = tree.store().alloc().unwrap();
+        if p.raw() >= page_count {
+            break;
+        }
+        reclaimed.push(p);
+    }
+    assert!(reclaimed.contains(&late), "the late page was reclaimed");
     assert_eq!(tree.check_invariants(), Ok(()));
 }
 
@@ -373,4 +375,41 @@ fn a_failed_page_write_fails_later_checkpoints() {
     assert_eq!(tree.get(&key(2)), Ok(None));
     assert_eq!(tree.get(&key(1)), Ok(Some(b"v".to_vec())));
     assert_eq!(tree.check_invariants(), Ok(()));
+}
+
+/// Splits between a checkpoint's cut and its commit, or before a checkpoint
+/// that its hook aborts, must reach the next commit: the first checkpoint
+/// does not cover them, and nothing else would write their inner nodes.
+#[test]
+fn splits_during_or_before_a_failed_checkpoint_reach_the_next_commit() {
+    // A tiny buffer, so puts merge and split at once.
+    let config = TreeConfig {
+        circular_buffer_bytes: 1024,
+        ..small()
+    };
+    for abort in [false, true] {
+        let tree = Tree::in_memory(config).unwrap();
+        (0..400).for_each(|i| tree.put(&key(i), b"first").unwrap());
+        let before = tree.inner_count();
+        let result = tree.checkpoint_with(|_| {
+            // The hook runs after the cut and before the commit.
+            (400..1200).for_each(|i| tree.put(&key(i), b"second").unwrap());
+            if abort {
+                return Err(LogError::Other("wal down"));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_err(), abort);
+        assert!(tree.inner_count() > before, "the hook split inner nodes");
+        assert!(!tree.inner.dirty_frames().is_empty(), "abort = {abort}");
+
+        tree.checkpoint().unwrap();
+        assert!(tree.inner.dirty_frames().is_empty(), "abort = {abort}");
+        assert!(tree.leaves.dirty_chunks().is_empty(), "abort = {abort}");
+
+        let tree = Tree::open(tree.into_store()).unwrap();
+        assert_eq!(tree.check_invariants(), Ok(()));
+        assert_eq!(tree.verify_leaves(), Ok(()));
+        assert!((0..1200).all(|i| tree.get(&key(i)).unwrap().is_some()));
+    }
 }

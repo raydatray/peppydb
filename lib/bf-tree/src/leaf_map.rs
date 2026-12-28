@@ -622,6 +622,16 @@ impl LeafMap {
             reason: "no stored page",
         })?;
         self.store.read(page_number, buf)?;
+        self.check_page(id, buf)
+    }
+
+    /// Check the bytes of leaf `id`'s stored page: the checksum, the header
+    /// (in debug builds the whole page), and the leaf it names.
+    pub(super) fn check_page<'s>(
+        &self,
+        id: LeafId,
+        buf: &'s mut [u8],
+    ) -> Result<&'s mut Page, TreeError> {
         if !bf_tree_page::verify_stored_checksum(buf) {
             return Err(TreeError::CorruptLeaf {
                 id,
@@ -727,14 +737,12 @@ impl LeafMap {
     }
 
     /// Total number of leaf slots in `self.pages` (live leaves plus holes).
-    #[allow(dead_code)]
     pub(super) fn page_len(&self) -> usize {
         self.pages.len()
     }
 
     /// Snapshot only the `LeafId -> Option<PageNumber>` slots belonging to
     /// `chunks`, without taking any leaf lock (`O(dirty)` under `gate.write()`).
-    #[allow(dead_code)]
     pub(super) fn snapshot_chunks(
         &self,
         chunks: &[usize],
@@ -763,7 +771,6 @@ impl LeafMap {
     /// Sorted level-0 `LeafTable` chunks changed since the last commit. The
     /// caller must hold `gate.write()`, so no write-through is in flight and
     /// every entry is at or below the write watermark.
-    #[allow(dead_code)]
     pub(super) fn dirty_chunks(&self) -> Vec<usize> {
         let superseded = self.superseded.lock();
         superseded.dirty_chunks.keys().copied().collect()
@@ -771,7 +778,6 @@ impl LeafMap {
 
     /// Forget the dirty chunks that a commit at watermark `written` covers. A
     /// chunk written again since the cut stays dirty.
-    #[allow(dead_code)]
     pub(super) fn clear_dirty_chunks_through(&self, written: u64) {
         let mut superseded = self.superseded.lock();
         superseded.dirty_chunks.retain(|_, seq| *seq > written);
@@ -779,7 +785,6 @@ impl LeafMap {
 
     /// Queue additional superseded pages (replaced inner or table pages) under
     /// `seq` so they follow the same `FreePin` snapshot pinning as leaf pages.
-    #[allow(dead_code)]
     pub(super) fn record_superseded(&self, pages: impl IntoIterator<Item = PageNumber>, seq: u64) {
         let mut superseded = self.superseded.lock();
         for page in pages {
