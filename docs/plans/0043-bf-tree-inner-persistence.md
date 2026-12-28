@@ -387,7 +387,7 @@ pub struct LoadedTable {
 - [x] `[4/8][bf-tree-inner-persistence][superblock] extend State with root and table roots (v3)`
 - [x] `[5/8][bf-tree-inner-persistence][node-table] extract shadow-paged bf-tree-node-table crate`
 - [x] `[6/8][bf-tree-inner-persistence][checkpoint] track dirty frames and hold gate across splits`
-- [ ] `[7/8][bf-tree-inner-persistence][open] persist dirty inner nodes and tables, open and snapshot from tables`
+- [x] `[7/8][bf-tree-inner-persistence][open] persist dirty inner nodes and tables, open and snapshot from tables`
 - [ ] `[8/8][bf-tree-inner-persistence][docs] update inner-node and persistence design docs and finalize plan`
 - [ ] Complete verification and update design docs.
 

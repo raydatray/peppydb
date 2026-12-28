@@ -76,6 +76,7 @@ fn empty_tree() -> Tree {
             ChildRef::Leaf(LeafId::new(0).unwrap()),
         ),
         LeafMap::for_config(Box::new(store), [], &config).unwrap(),
+        PersistedTables::empty(config.leaf_capacity),
     )
 }
 

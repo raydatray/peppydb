@@ -51,7 +51,6 @@ impl Image {
         })
     }
 
-    #[allow(dead_code)]
     pub(super) fn bytes(&self) -> &[u8; IMAGE_BYTES] {
         &self.bytes
     }

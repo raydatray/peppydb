@@ -35,16 +35,19 @@ fn a_write_through_moves_the_leaf_and_supersedes_its_old_page() {
     assert_ne!(second, first, "a fresh page");
     assert_eq!(page.write_seq(), 2);
     assert_eq!(tree.leaves.write_seq(), 2);
-    // Flush freed the replaced page: the next write reuses it.
+    let pages_after_first_cp = tree.store().page_count();
+    // Flush freed the replaced leaf and LeafTable pages: the next checkpoint
+    // reuses them without growing the store.
     tree.put(b"b", b"2").unwrap();
     tree.checkpoint().unwrap();
-    assert_eq!(stored(&tree, leaf(0)).0, first);
-    assert_eq!(tree.store().page_count(), 2);
+    assert_ne!(stored(&tree, leaf(0)).0, second);
+    assert_eq!(tree.store().page_count(), pages_after_first_cp);
 }
 
 #[test]
 fn supersessions_wait_for_a_flush() {
     let tree = Tree::in_memory(config(256, 128, 8, 16)).unwrap();
+    let base_pages = tree.store().page_count();
     let mut bytes = tree.leaves.page_copy(leaf(0)).unwrap();
     tree.leaves.overwrite(leaf(0), &mut bytes).unwrap();
     tree.leaves.overwrite(leaf(0), &mut bytes).unwrap();
@@ -54,7 +57,11 @@ fn supersessions_wait_for_a_flush() {
         superseded.iter().map(|&(_, seq)| seq).collect::<Vec<_>>(),
         [2, 3]
     );
-    assert_eq!(tree.store().page_count(), 3, "nothing was overwritten");
+    assert_eq!(
+        tree.store().page_count(),
+        base_pages + 2,
+        "nothing was overwritten"
+    );
 }
 
 #[test]
@@ -138,11 +145,13 @@ fn a_leaf_written_through_n_times_holds_n_plus_one_pages_until_a_checkpoint() {
         assert_eq!(tree.store().page_count(), pages + n, "nothing reused yet");
     }
     tree.checkpoint().unwrap();
-    // The five replaced pages are free again: five allocations reuse them.
+    let after_cp = tree.store().page_count();
+    // The five replaced leaf pages and one replaced LeafTable page are free:
+    // five allocations reuse them without growing the store.
     for _ in 0..5 {
-        assert!(tree.store().alloc().unwrap().raw() < pages + 5);
+        assert!(tree.store().alloc().unwrap().raw() < after_cp);
     }
-    assert_eq!(tree.store().page_count(), pages + 5);
+    assert_eq!(tree.store().page_count(), after_cp);
 }
 
 #[test]

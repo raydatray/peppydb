@@ -30,13 +30,18 @@
 //! assert_eq!(tree.iter().count(), 999);
 //! ```
 
+use std::collections::HashMap;
+
 use bf_tree_circular_buffer::CircularBuffer;
 use bf_tree_inner_node::{HEADER_BYTES, InnerNode, entry_size};
 use bf_tree_mini_page::SizeClasses;
 use bf_tree_node_id::ChildRef;
+use bf_tree_node_table::{NodeTable, NodeTableError};
 use bf_tree_page::{Fence, Fences, Page};
+use bf_tree_store::AlignedBuf;
 use bf_tree_sync::Mutex;
 use bf_tree_sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use zerocopy::FromBytes;
 
 // Types from the internal crates that appear in this crate's public API, so
 // that callers need no other dependency. Other items stay internal.
@@ -317,10 +322,6 @@ pub enum TreeError {
     /// name.
     #[error("the tree has the most leaves a page header can name")]
     TooManyLeaves,
-    /// The stored leaves do not tile the key space or exceed the stored
-    /// configuration, so no tree can be rebuilt from them.
-    #[error("inconsistent leaves: {0}")]
-    InconsistentLeaves(&'static str),
     /// A leaf operation failed unexpectedly. This indicates a tree bug.
     #[error("internal leaf error: {0}")]
     Page(#[from] PageError),
@@ -355,13 +356,43 @@ pub enum TreeError {
     StoreFailed,
 }
 
+impl From<NodeTableError> for TreeError {
+    fn from(error: NodeTableError) -> Self {
+        match error {
+            NodeTableError::Store(store) => Self::Store(store),
+            NodeTableError::Corrupt(reason) => Self::InvalidStore(reason),
+        }
+    }
+}
+
+/// On-disk shadow-paged `LeafTable` and `InnerTable` trackers owned by
+/// [`Tree::checkpointing`].
+#[derive(Debug)]
+struct PersistedTables {
+    leaves: NodeTable,
+    inners: NodeTable,
+    /// RAM address book for `InnerId -> Option<PageNumber>` so rewriting a
+    /// dirty `InnerTable` chunk never reads the old chunk back from disk.
+    inner_pages: Vec<Option<PageNumber>>,
+}
+
+impl PersistedTables {
+    fn empty(page_size: usize) -> Self {
+        Self {
+            leaves: NodeTable::empty(page_size),
+            inners: NodeTable::empty(page_size),
+            inner_pages: Vec::new(),
+        }
+    }
+}
+
 /// An ordered map from nonempty byte keys to byte values, shared between
 /// threads.
 ///
 /// Leaves live in a [`PageStore`] behind a leaf mapping table with one
-/// reader-writer lock per leaf; inner nodes are in-memory data derived from
-/// leaf fences, in version-locked frames that readers never lock. Every
-/// operation takes `&self`.
+/// reader-writer lock per leaf. Inner nodes stay in memory, in version-locked
+/// frames that readers never lock, and checkpoints persist the ones that
+/// changed. Every operation takes `&self`.
 ///
 /// Lock order: a thread acquires waitable locks only in this order, so no
 /// cycle of waits can form.
@@ -393,8 +424,8 @@ pub struct Tree {
     policy: Policy,
     /// A sync or commit failed; see [`StoreFailurePolicy`].
     store_failed: AtomicBool,
-    /// One checkpoint at a time.
-    checkpointing: Mutex<()>,
+    /// One checkpoint at a time; also guards the shadow-paged table trackers.
+    checkpointing: Mutex<PersistedTables>,
     /// Every write with a sequence at or below this has been applied.
     /// Advanced with `fetch_max` after the leaf lock is released.
     applied: AtomicU64,
@@ -474,7 +505,7 @@ impl Tree {
         &self,
         before_commit: impl FnOnce(CommitPoint) -> Result<(), LogError>,
     ) -> Result<State, TreeError> {
-        let _one = self.checkpointing.lock();
+        let mut tables = self.checkpointing.lock();
         if self.store_failed() {
             return Err(TreeError::CheckpointFailed);
         }
@@ -497,7 +528,7 @@ impl Tree {
                 Residency::Base => {}
             }
         }
-        self.commit_written(applied, before_commit)
+        self.commit_written(&mut tables, applied, before_commit)
     }
 
     /// Every write with a sequence at or below this has been applied.
@@ -510,38 +541,143 @@ impl Tree {
         self.leaves.store().state()
     }
 
-    /// Commit every write-through so far: read the write watermark `W` and
-    /// the captured sequence with none in flight, sync, run the pre-commit
-    /// hook, commit, then free the pages that writes at or below `W`
-    /// replaced, unless a snapshot pins them. Commits `applied` as the
-    /// applied watermark. Holds `checkpointing`, or runs before the tree is
-    /// shared.
+    /// Snapshot a consistent cut under `gate.write()` (only the dirty chunks
+    /// and frames, with no scan of the clean ones), shadow-write dirty inner nodes and
+    /// `NodeTable` chunks, sync, run the pre-commit hook, commit the
+    /// superblock, and reclaim superseded pages (respecting `FreePin`).
+    ///
+    /// Modeled by `CheckpointCut`, `CheckpointFlushClean`, `CheckpointFlushDirty`,
+    /// `CheckpointCommit`, `CheckpointAbort`, and `Reclaim` in `spec/Checkpoint.tla`.
     fn commit_written(
         &self,
+        tables: &mut PersistedTables,
         applied: u64,
         before_commit: impl FnOnce(CommitPoint) -> Result<(), LogError>,
     ) -> Result<State, TreeError> {
         // Every effect in a page at or below `W` entered `last_seq` before it
-        // was applied, and the gate waits for every write-through at or below
-        // `W`; so `last_seq` read under the gate covers every captured effect.
-        let (written, captured) = self
-            .leaves
-            .write_watermark_with(|| self.last_seq.load(Ordering::Acquire));
+        // was applied, and the gate waits for every write-through and split
+        // install at or below `W`; so `(root, leaf_chunk_snap, dirty_frames)`
+        // form a consistent tree cut.
+        let (
+            written,
+            (captured, root, leaf_len, dirty_leaf_chunks, leaf_chunk_snap, dirty_frames, inner_len),
+        ) = self.leaves.write_watermark_with(|| {
+            let leaf_len = self.leaves.page_len();
+            let dirty_leaf_chunks = self.leaves.dirty_chunks();
+            let required = tables.leaves.required_chunks(leaf_len, &dirty_leaf_chunks);
+            let leaf_chunk_snap = self.leaves.snapshot_chunks(&required, leaf_len);
+            (
+                self.last_seq.load(Ordering::Acquire),
+                self.inner.root_raw(),
+                leaf_len,
+                dirty_leaf_chunks,
+                leaf_chunk_snap,
+                self.inner.dirty_frames(),
+                self.inner.len(),
+            )
+        });
+
+        let store = self.leaves.store();
+        let page_size = store.page_size();
+        let inner_cap = self.config.inner_capacity;
+
+        // Shadow-write only the dirty inner nodes.
+        let mut new_inner_writes = Vec::with_capacity(dirty_frames.len());
+        let mut replaced_inners = Vec::new();
+        for &(inner_id, ver, ref image) in &dirty_frames {
+            let mut buf = AlignedBuf::zeroed(page_size);
+            buf.as_mut_slice()[..inner_cap].copy_from_slice(&image.bytes()[..inner_cap]);
+            let node = InnerNode::mut_from_bytes(&mut buf.as_mut_slice()[..inner_cap])
+                .expect("inner_capacity holds header");
+            node.seal(inner_id)?;
+            let page = store.alloc()?;
+            if let Some(old) = tables.inner_pages.get(inner_id.index()).copied().flatten() {
+                replaced_inners.push(old);
+            }
+            new_inner_writes.push((inner_id, ver, page, buf));
+        }
+        if !new_inner_writes.is_empty() {
+            let batch: Vec<(PageNumber, &[u8])> = new_inner_writes
+                .iter()
+                .map(|(_, _, page, buf)| (*page, buf.as_slice()))
+                .collect();
+            self.durable(|| Ok(store.write_batch(&batch)?))?;
+        }
+
+        // Flush both NodeTables using O(dirty) sparse overlays (zero full-table clone).
+        let leaf_fanout = tables.leaves.fanout();
+        let pending_leaves = self.durable(|| {
+            Ok(tables
+                .leaves
+                .flush(store, leaf_len, &dirty_leaf_chunks, |id| {
+                    leaf_chunk_snap[&(id / leaf_fanout)][id % leaf_fanout]
+                })?)
+        })?;
+
+        let inner_fanout = tables.inners.fanout();
+        let mut new_inner_map = HashMap::with_capacity(new_inner_writes.len());
+        let mut dirty_inner_chunks = Vec::with_capacity(new_inner_writes.len());
+        for &(inner_id, _, page, _) in &new_inner_writes {
+            new_inner_map.insert(inner_id.index(), page);
+            dirty_inner_chunks.push(inner_id.index() / inner_fanout);
+        }
+        let pending_inners = self.durable(|| {
+            Ok(tables
+                .inners
+                .flush(store, inner_len, &dirty_inner_chunks, |id| {
+                    new_inner_map
+                        .get(&id)
+                        .copied()
+                        .or_else(|| tables.inner_pages.get(id).copied().flatten())
+                })?)
+        })?;
+
         self.durable(|| self.leaves.sync())?;
-        before_commit(CommitPoint {
+        if let Err(error) = before_commit(CommitPoint {
             applied_seq: applied,
             captured_seq: captured.max(applied),
-        })
-        .map_err(TreeError::Log)?;
-        let current = self.leaves.store().state();
+        }) {
+            // Leave the committed state intact and free nothing now; queue the
+            // unreferenced shadow pages so a later committed checkpoint reclaims them.
+            self.leaves.record_superseded(
+                new_inner_writes
+                    .iter()
+                    .map(|&(_, _, page, _)| page)
+                    .chain(pending_leaves.written())
+                    .chain(pending_inners.written()),
+                written,
+            );
+            return Err(TreeError::Log(error));
+        }
+
+        let current = store.state();
         let next = State {
             checkpoint_id: current.checkpoint_id + 1,
             applied_seq: applied,
             write_seq: written,
-            ..current
+            root,
+            inner_table_root: pending_inners.root,
+            leaf_table_root: pending_leaves.root,
         };
-        self.durable(|| Ok(self.leaves.store().commit(&next)?))?;
-        // The committed image names no page a covered write replaced.
+        self.durable(|| Ok(store.commit(&next)?))?;
+
+        // Commit succeeded: apply table deltas, mark persisted frames, and free
+        // superseded leaf, inner, and table pages (respecting FreePin).
+        self.leaves.record_superseded(
+            replaced_inners
+                .into_iter()
+                .chain(tables.leaves.replaced_by(&pending_leaves))
+                .chain(tables.inners.replaced_by(&pending_inners)),
+            written,
+        );
+        tables.leaves.apply(pending_leaves);
+        tables.inners.apply(pending_inners);
+        tables.inner_pages.resize(inner_len, None);
+        for &(inner_id, ver, page, _) in &new_inner_writes {
+            tables.inner_pages[inner_id.index()] = Some(page);
+            self.inner.mark_persisted(inner_id, ver);
+        }
+        self.leaves.clear_dirty_chunks_through(written);
         let covered = self.leaves.take_superseded_through(written);
         self.leaves.free_pages(covered)?;
         Ok(next)
@@ -595,25 +731,34 @@ impl Tree {
             leaf.id()
         };
 
+        let tables = PersistedTables::empty(config.leaf_capacity);
         let tree = Self::assemble(
             config,
             Inner::new(config.inner_capacity, ChildRef::Leaf(root)),
             leaves,
+            tables,
         );
         // Commit the empty tree, so that a store that is created and never
         // checkpointed reopens as an empty tree.
-        tree.commit_written(0, |_| Ok(()))?;
+        let mut tables = tree.checkpointing.lock();
+        tree.commit_written(&mut tables, 0, |_| Ok(()))?;
+        drop(tables);
         Ok(tree)
     }
 
-    fn assemble(config: TreeConfig, inner: Inner, leaves: LeafMap) -> Self {
+    fn assemble(
+        config: TreeConfig,
+        inner: Inner,
+        leaves: LeafMap,
+        tables: PersistedTables,
+    ) -> Self {
         Self {
             config,
             inner,
             leaves,
             policy: Policy::new(config.policy_seed),
             store_failed: AtomicBool::new(false),
-            checkpointing: Mutex::new(()),
+            checkpointing: Mutex::new(tables),
             applied: AtomicU64::new(0),
             last_seq: AtomicU64::new(0),
             sequencing: AtomicU8::new(apply::Sequencing::Unset as u8),

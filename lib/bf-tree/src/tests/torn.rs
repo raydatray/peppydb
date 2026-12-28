@@ -102,10 +102,11 @@ fn damage_to_a_committed_page_is_reported() {
     // A flipped body byte: the header still claims a committed page.
     bytes[200] ^= 0x01;
     tree.store().write(page_number, &bytes).unwrap();
+    let reopened = Tree::open(tree.into_store()).unwrap();
     assert_eq!(
-        Tree::open(tree.into_store()).err(),
-        Some(TreeError::CorruptPage {
-            page_number,
+        reopened.verify_leaves().err(),
+        Some(TreeError::CorruptLeaf {
+            id,
             reason: "checksum mismatch",
         })
     );
@@ -121,8 +122,9 @@ fn a_sealed_page_that_fails_validation_is_reported() {
     bytes[3] ^= 0x40; // the capacity field
     reseal_raw(&mut bytes);
     tree.store().write(page_number, &bytes).unwrap();
+    let reopened = Tree::open(tree.into_store()).unwrap();
     assert!(matches!(
-        Tree::open(tree.into_store()).err(),
-        Some(TreeError::CorruptPage { page_number: p, .. }) if p == page_number
+        reopened.verify_leaves().err(),
+        Some(TreeError::CorruptLeaf { id: victim, .. }) if victim == id
     ));
 }
