@@ -23,13 +23,14 @@
 //! operation of the default strategy, `load` included, contains at least one
 //! `SeqCst` read-modify-write (its `docs` module, "Atomic orderings").
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use bf_tree_inner_node::InnerNode;
 use bf_tree_node_id::InnerId;
-use bf_tree_sync::Table;
 use bf_tree_sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use bf_tree_sync::{Mutex, Table};
 use zerocopy::FromBytes;
 
 /// Every image has this many bytes; a node uses the first `capacity`.
@@ -50,7 +51,7 @@ impl Image {
         })
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn bytes(&self) -> &[u8; IMAGE_BYTES] {
         &self.bytes
     }
@@ -95,6 +96,10 @@ pub(super) struct Frames {
     table: Table<Frame>,
     next: AtomicUsize,
     capacity: usize,
+    /// The version of each frame allocated or changed since its last commit.
+    /// Writers record under the shared gate, so a checkpoint's exclusive gate
+    /// sees all of a split's entries or none. An innermost lock.
+    dirty: Mutex<BTreeMap<InnerId, u64>>,
 }
 
 impl Frames {
@@ -104,6 +109,7 @@ impl Frames {
             table: Table::new(),
             next: AtomicUsize::new(0),
             capacity,
+            dirty: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -112,9 +118,18 @@ impl Frames {
         self.capacity
     }
 
-    /// A frame that already holds `image`, at version 0. Nothing can reach
-    /// it until a published parent image or the root word names it.
+    /// A frame that already holds `image`, at version 0, dirty until a
+    /// checkpoint commits it. Nothing can reach it until a published parent
+    /// image or the root word names it.
     pub(super) fn alloc(&self, image: Arc<Image>) -> InnerId {
+        let id = self.alloc_persisted(image);
+        self.dirty.lock().insert(id, 0);
+        id
+    }
+
+    /// [`Frames::alloc`] for an image that `Tree::open` read from the store,
+    /// which is therefore not dirty.
+    pub(super) fn alloc_persisted(&self, image: Arc<Image>) -> InnerId {
         let index = self.next.fetch_add(1, Ordering::Relaxed);
         self.table.grow_to(index + 1);
         let frame = self.table.get(index).expect("grown above");
@@ -122,11 +137,43 @@ impl Frames {
         InnerId::from_index(index)
     }
 
+    /// The version and image of every dirty frame, without scanning the clean
+    /// ones. The entries stay until [`Frames::mark_persisted`], so a failed
+    /// checkpoint has nothing to restore. The caller must hold `gate.write()`,
+    /// so no split is in flight and each image is the one at its version.
+    ///
+    /// Modeled by `CheckpointCut` in `spec/Checkpoint.tla`.
+    pub(super) fn dirty_snapshots(&self) -> Vec<(InnerId, u64, Arc<Image>)> {
+        self.dirty
+            .lock()
+            .iter()
+            .map(|(&id, &version)| {
+                let frame = self.table.get(id.index()).expect("allocated frame");
+                debug_assert_eq!(frame.version.load(Ordering::Acquire), version);
+                let image = frame.image.load_full();
+                (id, version, image.expect("allocated frames hold an image"))
+            })
+            .collect()
+    }
+
+    /// Record that a commit covers frame `id` at `version`. A split since the
+    /// cut has recorded a later version, and the frame then stays dirty for the
+    /// next checkpoint.
+    ///
+    /// Modeled by `CheckpointCommit` in `spec/Checkpoint.tla`.
+    pub(super) fn mark_persisted(&self, id: InnerId, version: u64) {
+        let mut dirty = self.dirty.lock();
+        if dirty.get(&id) == Some(&version) {
+            dirty.remove(&id);
+        }
+    }
+
     /// The frame `id`. Panics on an ID this table did not allocate.
     pub(super) fn get(&self, id: InnerId) -> FrameRef<'_> {
         FrameRef {
+            id,
             frame: self.table.get(id.index()).expect("allocated frame"),
-            capacity: self.capacity,
+            frames: self,
         }
     }
 
@@ -139,8 +186,9 @@ impl Frames {
 /// A borrowed frame.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrameRef<'a> {
+    id: InnerId,
     frame: &'a Frame,
-    capacity: usize,
+    frames: &'a Frames,
 }
 
 impl<'a> FrameRef<'a> {
@@ -159,7 +207,7 @@ impl<'a> FrameRef<'a> {
 
     /// [`FrameRef::read_image`] through the node view.
     pub(super) fn read<R>(self, f: impl FnOnce(&InnerNode) -> R) -> Result<(u64, R), Retry> {
-        let capacity = self.capacity;
+        let capacity = self.frames.capacity;
         self.read_image(|image| f(image.node(capacity)))
     }
 
@@ -181,7 +229,7 @@ impl<'a> FrameRef<'a> {
                 .image
                 .load_full()
                 .expect("allocated frames hold an image"),
-            capacity: self.capacity,
+            capacity: self.frames.capacity,
         }
     }
 
@@ -206,8 +254,9 @@ impl<'a> FrameRef<'a> {
                 // Order the odd version before the image store (module docs).
                 fence(Ordering::Release);
                 return FrameWrite {
+                    id: self.id,
                     frame: self.frame,
-                    capacity: self.capacity,
+                    frames: self.frames,
                     locked: version + 1,
                     current: self
                         .frame
@@ -246,8 +295,9 @@ impl Snapshot {
 /// still names the unchanged image.
 #[derive(Debug)]
 pub(super) struct FrameWrite<'a> {
+    id: InnerId,
     frame: &'a Frame,
-    capacity: usize,
+    frames: &'a Frames,
     /// The odd version this guard set.
     locked: u64,
     /// The image published when the guard was taken; stable while it holds
@@ -269,12 +319,12 @@ impl FrameWrite<'_> {
         self.draft
             .as_ref()
             .unwrap_or(&self.current)
-            .node(self.capacity)
+            .node(self.frames.capacity)
     }
 
     /// The draft's node, copied from the current image on first use.
     pub(super) fn node_mut(&mut self) -> &mut InnerNode {
-        let capacity = self.capacity;
+        let capacity = self.frames.capacity;
         self.image_mut().node_mut(capacity)
     }
 
@@ -292,8 +342,11 @@ impl Drop for FrameWrite<'_> {
     fn drop(&mut self) {
         match self.draft.take() {
             Some(draft) => {
+                let version = self.locked + 1;
                 self.frame.image.store(Some(draft)); // image first,
-                self.frame.version.store(self.locked + 1, Ordering::Release); // then version
+                // Recorded while the frame is held, so in version order.
+                self.frames.dirty.lock().insert(self.id, version);
+                self.frame.version.store(version, Ordering::Release); // then version
             }
             // Nothing changed: the old version still names the image.
             None => self.frame.version.store(self.locked - 1, Ordering::Release),

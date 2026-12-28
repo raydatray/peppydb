@@ -287,7 +287,12 @@ impl Tree {
                 (left, &mut scratch.page[..n]),
                 (right.id(), &mut scratch.right[..n]),
             ];
-            self.leaves.write_through(&mut pages)?;
+            // Hold `gate.read()` across both `write_through_locked` and
+            // `install` so a checkpoint's `gate.write()` cut never captures a
+            // split's leaves without its inner-node separator (`SplitBegin` and
+            // `SplitInstall` in `spec/Checkpoint.tla`).
+            let gate = self.leaves.read_gate();
+            self.leaves.write_through_locked(&gate, &mut pages)?;
             self.install(left, separator, right.id())
         })();
         match result {

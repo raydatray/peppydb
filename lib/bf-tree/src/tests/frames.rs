@@ -150,3 +150,54 @@ fn validated_reads_hold_the_image_of_their_version() {
         });
     });
 }
+
+#[test]
+fn dirty_tracking_follows_published_versions() {
+    let frames = Frames::new(CAPACITY);
+    let fresh = frames.alloc(node_image(1));
+    let loaded = frames.alloc_persisted(node_image(2));
+
+    // Freshly allocated frames start dirty; loaded frames start clean.
+    let dirty = frames.dirty_snapshots();
+    assert_eq!(dirty.len(), 1);
+    assert_eq!((dirty[0].0, dirty[0].1), (fresh, 0));
+
+    // Marking `fresh` persisted at version 0 clears it.
+    frames.mark_persisted(fresh, 0);
+    assert!(frames.dirty_snapshots().is_empty());
+
+    // Publishing a new image on `loaded` bumps version 0 -> 2 and dirties it.
+    {
+        let mut guard = frames.get(loaded).write();
+        guard
+            .node_mut()
+            .try_insert(b"k", ChildRef::Leaf(LeafId::new(3).unwrap()))
+            .unwrap();
+    }
+    let dirty = frames.dirty_snapshots();
+    assert_eq!(dirty.len(), 1);
+    assert_eq!((dirty[0].0, dirty[0].1), (loaded, 2));
+
+    // A publication between the cut (version 2) and its commit: the commit
+    // covers only version 2, so the frame stays dirty at version 4.
+    {
+        let mut guard = frames.get(loaded).write();
+        guard
+            .node_mut()
+            .try_insert(b"z", ChildRef::Leaf(LeafId::new(4).unwrap()))
+            .unwrap();
+    }
+    frames.mark_persisted(loaded, 2);
+    let dirty = frames.dirty_snapshots();
+    assert_eq!(dirty.len(), 1);
+    assert_eq!((dirty[0].0, dirty[0].1), (loaded, 4));
+
+    // Taking a cut removes nothing, so a failed checkpoint loses nothing.
+    assert_eq!(frames.dirty_snapshots().len(), 1);
+    frames.mark_persisted(loaded, 4);
+    assert!(frames.dirty_snapshots().is_empty());
+
+    // Releasing a frame without a draft records nothing.
+    drop(frames.get(loaded).write());
+    assert!(frames.dirty_snapshots().is_empty());
+}

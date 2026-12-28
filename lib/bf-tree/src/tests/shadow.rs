@@ -144,3 +144,20 @@ fn a_leaf_written_through_n_times_holds_n_plus_one_pages_until_a_checkpoint() {
     }
     assert_eq!(tree.store().page_count(), pages + 5);
 }
+
+#[test]
+fn rewriting_a_leaf_records_its_table_chunk_once() {
+    let tree = Tree::in_memory(config(256, 128, 8, 16)).unwrap();
+    let mut bytes = tree.leaves.page_copy(leaf(0)).unwrap();
+    for _ in 0..100 {
+        tree.leaves.overwrite(leaf(0), &mut bytes).unwrap();
+    }
+    assert_eq!(tree.leaves.dirty_chunks(), [0]);
+
+    // A commit at an earlier watermark keeps a chunk written since.
+    let written = tree.leaves.write_seq();
+    tree.leaves.clear_dirty_chunks_through(written - 1);
+    assert_eq!(tree.leaves.dirty_chunks(), [0]);
+    tree.leaves.clear_dirty_chunks_through(written);
+    assert!(tree.leaves.dirty_chunks().is_empty());
+}

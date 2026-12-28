@@ -18,7 +18,7 @@
 /// Raw value that no ID may use, matching the page's no-backing-leaf sentinel.
 const RESERVED: u64 = u64::MAX;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct InnerId(u64);
 
