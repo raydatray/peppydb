@@ -4,38 +4,38 @@
   "name": "buck2",
   "platforms": {
     "macos-aarch64": {
-      "size": 34590462,
+      "size": 25364201,
       "hash": "blake3",
-      "digest": "f7fd535bcd15567d92e4384f767e6cfc0d96382b8fcaaf8f0cf8e1274a64dd02",
+      "digest": "69f58e8e4c14c032dc6bf58100839bb47d267626576241a3302a22ff71bae2a0",
       "format": "zst",
       "path": "buck2-aarch64-apple-darwin",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-11-01/buck2-aarch64-apple-darwin.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/buck2-aarch64-apple-darwin.zst"
         }
       ]
     },
     "linux-x86_64": {
-      "size": 40397557,
+      "size": 29591466,
       "hash": "blake3",
-      "digest": "a9f6b3ce8b85851747ffd1fdd0d231aa9eefe6fd5427b8f069a013a59a1dc358",
+      "digest": "7ffda31f9a7dfe262d9b0ed86d6a66e13161cc0bfbc6f4180dbe3b64090a579f",
       "format": "zst",
       "path": "buck2-x86_64-unknown-linux-musl",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-11-01/buck2-x86_64-unknown-linux-musl.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/buck2-x86_64-unknown-linux-musl.zst"
         }
       ]
     },
     "linux-aarch64": {
-      "size": 38541162,
+      "size": 28372155,
       "hash": "blake3",
-      "digest": "896a90e6803e09abe3d60af1a4e003970a2952581f63e7fa38b929cc5e1f499e",
+      "digest": "16191292e8dc2a24927487e2ecf1d5753f705b0096b45f983051c3bb3c19952b",
       "format": "zst",
       "path": "buck2-aarch64-unknown-linux-musl",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-11-01/buck2-aarch64-unknown-linux-musl.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/buck2-aarch64-unknown-linux-musl.zst"
         }
       ]
     }
