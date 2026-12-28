@@ -4,13 +4,13 @@
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use super::StoreError;
+use super::{PageNumber, StoreError};
 use bf_tree_page::Page;
 
 /// Magic bytes at the start of every superblock copy.
 pub const MAGIC: [u8; 8] = *b"PEPPYBF\0";
 /// The only superblock layout this crate reads and writes.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Bytes of one superblock copy, whatever the page size.
 pub const SUPERBLOCK_BYTES: usize = 4096;
 /// Byte offset of page number 0: after two superblock copies.
@@ -31,16 +31,23 @@ pub struct Superblock {
     pub max_value_len: usize,
 }
 
-/// Committed checkpoint watermark reflected by the store's durable pages.
-/// All fields are zero for a fresh store.
+/// Committed checkpoint watermark and root pointers reflected by the store's
+/// durable pages. All numeric fields are zero and table roots are `None` for
+/// a fresh store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub checkpoint_id: u64,
     pub applied_seq: u64,
     pub write_seq: u64,
+    /// Packed `ChildRef` of the tree root (tree-private encoding).
+    pub root: u64,
+    /// Root page of the persisted inner-node ID table, if any inner nodes exist.
+    pub inner_table_root: Option<PageNumber>,
+    /// Root page of the persisted leaf ID table, if committed.
+    pub leaf_table_root: Option<PageNumber>,
 }
 
-/// On-disk superblock copy, version 2. Little-endian, zero-padded to the
+/// On-disk superblock copy, version 3. Little-endian, zero-padded to the
 /// copy's length. `crc` is the CRC32C of every byte before it.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
@@ -54,12 +61,15 @@ struct EncodedSuperblock {
     checkpoint_id: U64,
     applied_seq: U64,
     write_seq: U64,
+    root: U64,
+    inner_table_root: U64,
+    leaf_table_root: U64,
     crc: U32,
 }
 
 /// Encoded bytes of one copy, before the zero padding.
 pub(crate) const ENCODED_BYTES: usize = size_of::<EncodedSuperblock>();
-const _: () = assert!(ENCODED_BYTES == 56);
+const _: () = assert!(ENCODED_BYTES == 80);
 
 const CRC_START: usize = ENCODED_BYTES - 4;
 
@@ -69,6 +79,12 @@ impl Superblock {
     pub fn validate(&self) -> Result<(), StoreError> {
         Page::check_capacity(self.page_size)
             .map_err(|_| StoreError::InvalidSuperblock("page size is not a valid page capacity"))?;
+
+        if self.inner_capacity > self.page_size {
+            return Err(StoreError::InvalidSuperblock(
+                "inner capacity exceeds page size",
+            ));
+        }
 
         let fields = [self.inner_capacity, self.max_key_len, self.max_value_len];
         if fields
@@ -106,6 +122,9 @@ impl Superblock {
             checkpoint_id: U64::new(state.checkpoint_id),
             applied_seq: U64::new(state.applied_seq),
             write_seq: U64::new(state.write_seq),
+            root: U64::new(state.root),
+            inner_table_root: U64::new(state.inner_table_root.map_or(u64::MAX, PageNumber::raw)),
+            leaf_table_root: U64::new(state.leaf_table_root.map_or(u64::MAX, PageNumber::raw)),
             crc: U32::ZERO,
         };
         encoded
@@ -145,6 +164,9 @@ impl Superblock {
             checkpoint_id: encoded.checkpoint_id.get(),
             applied_seq: encoded.applied_seq.get(),
             write_seq: encoded.write_seq.get(),
+            root: encoded.root.get(),
+            inner_table_root: PageNumber::new(encoded.inner_table_root.get()),
+            leaf_table_root: PageNumber::new(encoded.leaf_table_root.get()),
         };
 
         Ok((superblock, state))

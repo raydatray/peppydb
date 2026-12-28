@@ -211,6 +211,9 @@ fn commits_must_follow_the_current_checkpoint(store: &dyn PageStore) {
         checkpoint_id: 1,
         applied_seq: 7,
         write_seq: 9,
+        root: 3,
+        inner_table_root: PageNumber::new(11),
+        leaf_table_root: PageNumber::new(12),
     };
     store.commit(&first).unwrap();
     assert_eq!(store.state(), first);

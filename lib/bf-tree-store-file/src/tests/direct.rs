@@ -113,6 +113,7 @@ mod linux {
             checkpoint_id: 1,
             applied_seq: 5,
             write_seq: 9,
+            ..State::default()
         };
         store.commit(&state).unwrap();
         drop(store);

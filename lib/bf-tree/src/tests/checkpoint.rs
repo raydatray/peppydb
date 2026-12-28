@@ -104,6 +104,7 @@ fn create_commits_an_empty_tree() {
             checkpoint_id: 1,
             applied_seq: 0,
             write_seq: 1,
+            ..State::default()
         }
     );
     let tree = Tree::open(tree.into_store()).unwrap();
