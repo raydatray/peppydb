@@ -10,20 +10,21 @@ references (`ChildRef::Leaf(LeafId)` or `ChildRef::Inner(InnerId)`).
 
 ![InnerNode memory layout](assets/inner-node-layout.excalidraw.svg)
 
-- **Capacities.** Multiples of 64 bytes, from 64 through 4096 (normally 4096).
-  All integers are little-endian and 1-byte aligned, so any buffer alignment
-  works.
-- **Disjoint regions.** A 16-byte `Header` (holding `first_child`) starts the
-  node, followed by the sorted 8-byte `Slot` directory (growing right), the
-  contiguous free gap (`remaining_size`), and variable-length payloads (growing
-  left from the end of the buffer).
+- **Capacities.** Multiples of 64 bytes, from 64 through 4096 (normally 4096),
+  bounded by `inner_capacity <= leaf_capacity` so every inner node fits inside
+  one `PageStore` page. All integers are little-endian and 1-byte aligned, so
+  any buffer alignment works.
+- **Disjoint regions.** A 24-byte `Header` (holding `first_child`, `inner_id`,
+  and `crc`) starts the node, followed by the sorted 8-byte `Slot` directory
+  (growing right), the contiguous free gap (`remaining_size`), and
+  variable-length payloads (growing left from the end of the buffer).
 - **Densely packed.** Separators never change or delete after insertion, so no
   operation leaves a hole and no compaction exists.
 - **Typed child IDs.** Every child in a node shares one `children_kind` (fixed
   by `first_child` at `init`). IDs are opaque `u64` values (`u64::MAX` reserved)
   resolved by the tree, never raw pointers or disk offsets.
 
-### Header (16 bytes)
+### Header (24 bytes)
 
 | Bytes | Field | Meaning |
 | --- | --- | --- |
@@ -32,6 +33,8 @@ references (`ChildRef::Leaf(LeafId)` or `ChildRef::Inner(InnerId)`).
 | `4..6` | `remaining_size: U16` | Contiguous free bytes between the slot directory and payloads |
 | `6..8` | `children_kind: U16` | `0` = `LeafId`, `1` = `InnerId` (shared by all `n + 1` children) |
 | `8..16` | `first_child: U64` | Raw ID of child `0` (keys `< sep[0]`) |
+| `16..20` | `inner_id: U32` | Owning `InnerId` stamped on disk by `seal` (`u32::MAX` = none) |
+| `20..24` | `crc: U32` | CRC32C over the whole node with bytes `20..24` taken as zero (`0` in RAM) |
 
 ### Slot (8 bytes) and payload
 
@@ -47,7 +50,7 @@ The inline bytes are the stored prefix (not a duplicate preview). The payload at
 
 ```text
 entry_size(k) = 8 + max(k - 4, 0) + 8      // slot + key tail + right child
-payload_start = 16 + 8 * count + remaining_size
+payload_start = 24 + 8 * count + remaining_size
 ```
 
 ## Routing and inline-prefix search
@@ -92,14 +95,15 @@ flowchart TD
 
 | Operation | Behavior |
 | --- | --- |
-| `init(bytes, first)` | Validates capacity, zeroes buffer, writes header with `first_child` and `0` separators |
+| `init(bytes, first)` | Validates capacity, zeroes buffer, writes header with `first_child`, `inner_id = MAX`, `crc = 0`, and `0` separators |
 | `validate(bytes)` | Validates untrusted bytes against all layout invariants with zero heap allocations |
+| `seal(id)` / `verify_checksum(bytes)` | Stamps `inner_id` and CRC32C when persisting dirty nodes at checkpoint; verifies checksum on `Tree::open` (zero CRC work in RAM) |
 | `try_insert(key, right)` | Inserts one separator + right child; errors leave all bytes unchanged |
 | `split_with_insert(right_storage, key, right)` | Promotes separator `S[p]` to parent; `self` keeps `< S[p]` (with `first_child`), `right_storage` receives `> S[p]` (with `S[p].right_child` as its `first_child`); each side keeps `>= 1` separator |
 
 - **Admission rule.** A separator fits in an empty node when
-  `16 + entry_size(k) <= C`, but guaranteed splittability requires
-  `entry_size(k) <= floor((C - 16) / 2)` so a full node always has `>= 2`
+  `24 + entry_size(k) <= C`, but guaranteed splittability requires
+  `entry_size(k) <= floor((C - 24) / 2)` so a full node always has `>= 2`
   separators before a pending entry triggers `split_with_insert`.
   `TreeConfig::validate` enforces this ([BF-Tree structure](bf-tree-structure.md#admission-rule)).
 
@@ -114,7 +118,7 @@ Every node produced by `init`, `try_insert`, and `split_with_insert` satisfies:
 4. Payloads are disjoint and exactly partition `payload_start..capacity`.
 
 `InnerNode::validate` checks all four invariants on untrusted bytes using a
-fixed stack array (`[(u16, u16); 255]`, zero heap allocation) before callers
+fixed stack array (`[(u16, u16); 254]`, zero heap allocation) before callers
 trust external bytes. Shared-reference readers (`&InnerNode`) are also total:
 they clamp counts and offsets so `FromBytes` views over arbitrary bytes never
 panic or read out of bounds.
@@ -123,17 +127,20 @@ Optimistic latch coupling (OLC) and version words live **outside** `InnerNode`
 in `bf-tree`'s `Frames` ([concurrency](bf-tree-concurrency.md#frames)): readers
 descend lock-free over immutable 4 KiB `Arc<Image>` snapshots and validate the
 parent frame's version after reading each child reference, while writers mutate
-private copies on splits.
+private copies on splits. `Frames` also records which nodes changed since the last
+commit, so checkpoints write only those to fresh pages, and `Tree::open`
+reloads every node verbatim ([persistence](bf-tree-persistence.md#the-cut)).
 
 ## Upstream differences
 
 Follows [BF-Tree paper](../references.md#bf-tree-paper) §§3.4–3.5 and upstream
 `microsoft/bf-tree` (`src/nodes/inner_node.rs`):
 
-- **16-byte structural header + explicit `first_child`** instead of upstream's
-  32-byte header (which embeds the OLC version and snapshot metadata) plus a
-  16-byte dummy empty-key slot. Saves 32 bytes per node and keeps `InnerNode`
-  unaligned and `0 unsafe`.
+- **24-byte structural header + explicit `first_child` + `inner_id`/`crc`**
+  instead of upstream's 32-byte header (which embeds the OLC version and CPR
+  snapshot metadata) plus a 16-byte dummy empty-key slot. Saves 24 bytes per
+  node, adds self-verifying on-disk checksums, and keeps `InnerNode` unaligned
+  and `0 unsafe`.
 - **Typed opaque `ChildRef` IDs** instead of raw heap pointers / tagged page
   IDs, keeping node bytes position-independent and kind-checked.
 - **Byte-balanced `split_with_insert`** over `n + 1` entries (including the
