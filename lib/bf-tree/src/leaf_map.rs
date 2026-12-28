@@ -1,9 +1,11 @@
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{TreeConfig, TreeError};
 use bf_tree_circular_buffer::{Block, CircularBuffer, Kind, Victim};
 use bf_tree_mini_page::{Apply, MiniPage, MiniPageMut, SizeClasses};
 use bf_tree_node_id::LeafId;
+use bf_tree_node_table::slots_per_page;
 use bf_tree_page::{Page, PageError, RecordState};
 use bf_tree_store::{PageNumber, PageStore};
 use bf_tree_sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -53,6 +55,8 @@ pub(super) struct LeafMap {
     /// a leaf lock, and it never waits for one.
     pub(super) circular_buffer: CircularBuffer,
     pub(super) classes: SizeClasses,
+    /// Number of `LeafId` entries per `LeafTable` chunk (`slots_per_page`).
+    leaf_fanout: usize,
 }
 
 #[derive(Debug, Default)]
@@ -275,6 +279,7 @@ impl LeafMap {
                 .store(page.map_or(NO_PAGE, PageNumber::raw), Ordering::Relaxed);
         }
 
+        let leaf_fanout = slots_per_page(store.page_size());
         Self {
             store,
             next: AtomicUsize::new(entries.len()),
@@ -286,6 +291,7 @@ impl LeafMap {
             pages: table,
             circular_buffer,
             classes,
+            leaf_fanout,
         }
     }
 
@@ -640,6 +646,14 @@ impl LeafMap {
         Ok(page)
     }
 
+    /// Acquire the write-through gate shared. Held around single-leaf
+    /// write-throughs and across both `write_through_locked` and
+    /// `Inner::install` during leaf splits (`SplitBegin` / `SplitInstall` in
+    /// `spec/Checkpoint.tla`).
+    pub(super) fn read_gate(&self) -> RwLockReadGuard<'_, ()> {
+        self.gate.read()
+    }
+
     /// Write base pages to the store, each to a fresh page number: stamp
     /// each with one new write sequence and its leaf, seal its checksum,
     /// write it, and point the page table at it. A page that a write
@@ -656,7 +670,18 @@ impl LeafMap {
         &self,
         pages: &mut [(LeafId, &mut [u8])],
     ) -> Result<u64, TreeError> {
-        let _in_flight = self.gate.read();
+        let gate = self.read_gate();
+        self.write_through_locked(&gate, pages)
+    }
+
+    /// [`LeafMap::write_through`] when the caller already holds `gate` shared
+    /// (for example, `Tree::split_leaf`, which keeps the gate until the split
+    /// separator is installed in `Inner`).
+    pub(super) fn write_through_locked(
+        &self,
+        _gate: &RwLockReadGuard<'_, ()>,
+        pages: &mut [(LeafId, &mut [u8])],
+    ) -> Result<u64, TreeError> {
         let seq = self.write_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let (first, rest) = pages.split_first_mut().expect("at least one page");
         let mut allocated = Vec::with_capacity(1 + rest.len());
@@ -683,6 +708,7 @@ impl LeafMap {
             self.write_failed.store(true, Ordering::Release);
             return Err(error.into());
         }
+        let mut superseded = self.superseded.lock();
         for (id, page_number, _) in allocated {
             let old = self
                 .pages
@@ -690,10 +716,75 @@ impl LeafMap {
                 .expect("a known leaf")
                 .swap(page_number.raw(), Ordering::AcqRel);
             if let Some(old) = PageNumber::new(old) {
-                self.superseded.lock().pages.push((old, seq));
+                superseded.pages.push((old, seq));
             }
+            // Two leaves of one chunk can record out of sequence order.
+            let chunk = id.index() / self.leaf_fanout;
+            let latest = superseded.dirty_chunks.entry(chunk).or_default();
+            *latest = seq.max(*latest);
         }
         Ok(seq)
+    }
+
+    /// Total number of leaf slots in `self.pages` (live leaves plus holes).
+    #[allow(dead_code)]
+    pub(super) fn page_len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Snapshot only the `LeafId -> Option<PageNumber>` slots belonging to
+    /// `chunks`, without taking any leaf lock (`O(dirty)` under `gate.write()`).
+    #[allow(dead_code)]
+    pub(super) fn snapshot_chunks(
+        &self,
+        chunks: &[usize],
+        total: usize,
+    ) -> HashMap<usize, Vec<Option<PageNumber>>> {
+        let fanout = self.leaf_fanout;
+        let mut out = HashMap::with_capacity(chunks.len());
+        for &chunk_idx in chunks {
+            let start = chunk_idx * fanout;
+            let end = (start + fanout).min(total);
+            let slots: Vec<Option<PageNumber>> = (start..end)
+                .map(|index| {
+                    let raw = self
+                        .pages
+                        .get(index)
+                        .expect("index below len")
+                        .load(Ordering::Acquire);
+                    PageNumber::new(raw)
+                })
+                .collect();
+            out.insert(chunk_idx, slots);
+        }
+        out
+    }
+
+    /// Sorted level-0 `LeafTable` chunks changed since the last commit. The
+    /// caller must hold `gate.write()`, so no write-through is in flight and
+    /// every entry is at or below the write watermark.
+    #[allow(dead_code)]
+    pub(super) fn dirty_chunks(&self) -> Vec<usize> {
+        let superseded = self.superseded.lock();
+        superseded.dirty_chunks.keys().copied().collect()
+    }
+
+    /// Forget the dirty chunks that a commit at watermark `written` covers. A
+    /// chunk written again since the cut stays dirty.
+    #[allow(dead_code)]
+    pub(super) fn clear_dirty_chunks_through(&self, written: u64) {
+        let mut superseded = self.superseded.lock();
+        superseded.dirty_chunks.retain(|_, seq| *seq > written);
+    }
+
+    /// Queue additional superseded pages (replaced inner or table pages) under
+    /// `seq` so they follow the same `FreePin` snapshot pinning as leaf pages.
+    #[allow(dead_code)]
+    pub(super) fn record_superseded(&self, pages: impl IntoIterator<Item = PageNumber>, seq: u64) {
+        let mut superseded = self.superseded.lock();
+        for page in pages {
+            superseded.pages.push((page, seq));
+        }
     }
 
     /// Whether a page write failed since the map was created.
@@ -929,10 +1020,13 @@ impl PageStore for ReleasedStore {
     }
 }
 
-/// Superseded pages and the snapshots that pin them.
+/// Superseded pages, dirty `LeafTable` chunks, and the snapshots that pin them.
 #[derive(Debug, Default)]
 struct Superseded {
     pages: Vec<(PageNumber, u64)>,
+    /// The latest write sequence of each `LeafTable` chunk changed since the
+    /// last commit.
+    dirty_chunks: BTreeMap<usize, u64>,
     pins: usize,
 }
 

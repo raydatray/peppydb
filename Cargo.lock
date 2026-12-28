@@ -187,6 +187,7 @@ dependencies = [
  "bf-tree-inner-node",
  "bf-tree-mini-page",
  "bf-tree-node-id",
+ "bf-tree-node-table",
  "bf-tree-page",
  "bf-tree-store",
  "bf-tree-store-file",

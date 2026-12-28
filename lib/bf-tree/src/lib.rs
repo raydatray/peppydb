@@ -363,25 +363,24 @@ pub enum TreeError {
 /// leaf fences, in version-locked frames that readers never lock. Every
 /// operation takes `&self`.
 ///
-/// Lock order (plans 0016 and 0018): a thread acquires waitable locks only
-/// in this order, so no cycle of waits can form.
+/// Lock order: a thread acquires waitable locks only in this order, so no
+/// cycle of waits can form.
 ///
 /// 0. `checkpointing`, taken first and only by a checkpoint, which holds no
 ///    other lock then.
 /// 1. Leaf locks: at most one reachable leaf, plus a split's fresh right
 ///    leaf, which no other thread can reach.
-/// 2. Frame write locks, bottom-up by level, taken only by
-///    `Inner::install` while the thread holds the node whose split it
-///    propagates. Fresh frames are never locked.
-/// 3. `root_grow`, only while holding the current root's lock.
-/// 4. The write-through gate: shared by each write-through, under its leaf
-///    locks; exclusive only in the checkpoint's watermark read, with no
-///    leaf or frame lock held.
+/// 2. The write-through gate: shared by each write-through and across
+///    `write_through_locked` + `Inner::install` on splits; exclusive only in
+///    the checkpoint's cut snapshot, with no leaf or frame lock held.
+/// 3. Frame write locks, bottom-up by level, taken only by `Inner::install`
+///    under `gate.read()` while holding the split's leaf locks.
+/// 4. `root_grow`, only while holding the current root's lock.
 /// 5. Store locks: a store's page free list, which may in turn take the
 ///    locks below.
 /// 6. Innermost locks: the circular-buffer mutex, the superseded-page
-///    list, a memory store page's mutex, and table growth. Nothing is
-///    acquired while one is held.
+///    list, the dirty-frame map, a memory store page's mutex, and table
+///    growth. Nothing is acquired while one is held.
 ///
 /// Readers take no frame lock and no `root_grow`, and hold at most one leaf
 /// S lock. Scans release a leaf before locking the next; eviction and
