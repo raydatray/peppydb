@@ -382,7 +382,7 @@ pub struct LoadedTable {
 
 - [x] Agree on the design and commit stack with the user.
 - [x] `[1/8][bf-tree-inner-persistence][plan] draft dirty inner-node and paged table persistence plan`
-- [ ] `[2/8][bf-tree-inner-persistence][spec] model-check checkpoint and page reclamation in TLA+`
+- [x] `[2/8][bf-tree-inner-persistence][spec] model-check checkpoint and page reclamation in TLA+`
 - [ ] `[3/8][bf-tree-inner-persistence][inner-header] add inner_id and crc32c seal/verify to InnerNode header`
 - [ ] `[4/8][bf-tree-inner-persistence][superblock] extend State with root and table roots (v3)`
 - [ ] `[5/8][bf-tree-inner-persistence][node-table] extract shadow-paged bf-tree-node-table crate`
