@@ -16,7 +16,7 @@ table, `load_base`, `write_through`).
 
 The code is in `lib/bf-tree/src/`: `maintain.rs` (hints, promotion,
 deferral), `policy.rs` (the random generator), `write.rs` (direct writes
-into full pages), `leaf_map.rs` (the entry and its residency), `read.rs`,
+into full pages), `leaf_frames.rs` (the entry and its residency), `read.rs`,
 `scan.rs`, and `evict.rs`.
 
 ## Terms
@@ -50,7 +50,7 @@ no mini-page, so a direct write goes into the page itself.
 
 `LeafEntry::dirty` is true only for a `Full` leaf whose page is newer than
 the store. A direct write that changes a byte sets it. A write-back
-(`LeafMap::write_back`) clears it. `take_full` moves the block and the flag
+(`LeafFrames::write_back`) clears it. `take_full` moves the block and the flag
 out together, and `set_full(block, dirty)` puts them back, so relocation
 keeps the flag. The entry stays within one 64-byte cache line
 (`the_entry_stays_within_a_cache_line`).
@@ -145,7 +145,7 @@ pub(super) enum Hint {
 `Tree::maintain` applies a `Noted` value after the reader has released S:
 
 1. If there is nothing to do, return.
-2. Try the leaf's exclusive (X) lock once with `LeafMap::try_write`. If the
+2. Try the leaf's exclusive (X) lock once with `LeafFrames::try_write`. If the
    lock is busy, drop the hint.
 3. If the version differs from the noted one, drop the hint.
 4. Relocate the block if it is aging, then apply the hint (`apply_hint`).
@@ -159,7 +159,7 @@ Each hint is valid because of the version rule:
 
 - **`Cache`** needs the base page unchanged since the read, and it must not
   hide a newer write of the same key. Every base-page change bumps the
-  version (see [Guarantees](#guarantees)). Every call to `LeafMap::buffer`
+  version (see [Guarantees](#guarantees)). Every call to `LeafFrames::buffer`
   also bumps it, because it goes through `take_mini`. A buffered write
   between the read and the hint therefore makes the hint stale. As a second
   guard, `MiniPage::apply` never lets a clean record replace a dirty one:
@@ -183,7 +183,7 @@ hint. Plan 0023 did not measure this cost; it remains open.
 In record mode, a promoting read returns `Hint::Cache`. A found key gives
 a `Cache` record with its value. A missing key gives a `Phantom` record,
 the negative cache: the next read of that key answers "absent" without the
-base page. `cache_fill` buffers the record through `LeafMap::buffer`,
+base page. `cache_fill` buffers the record through `LeafFrames::buffer`,
 which creates a mini-page at the smallest class or grows the existing one.
 The fill follows three rules:
 
@@ -276,15 +276,15 @@ allocate from the circular buffer.
 
 **Direct writes.** `Tree::place` writes into a full page with `write_full`:
 
-- `Insert` calls `Page::try_upsert`. On `PageFull` with reclaimable bytes,
+- `Insert` calls `LeafNode::try_upsert`. On `NodeFull` with reclaimable bytes,
   it compacts the page and tries once more.
-- `Delete` calls `Page::remove`.
+- `Delete` calls `LeafNode::remove`.
 - `Cache` and `Phantom` change nothing.
 
 A direct write costs one record shift instead of a page rebuild, and it
 never splits. If a byte changed, the leaf is marked dirty.
 
-**Overflow.** If the record does not fit, `LeafMap::release_full` writes
+**Overflow.** If the record does not fit, `LeafFrames::release_full` writes
 the page back if it is dirty, frees the block, and makes the leaf `Base`.
 The record is then buffered by the ordinary path. A fresh mini-page always
 takes one record (the admission rule), so the fallback cannot fail for

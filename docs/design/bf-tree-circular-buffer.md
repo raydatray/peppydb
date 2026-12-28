@@ -61,7 +61,7 @@ stateDiagram-v2
 ## Safety and verification
 
 `bf-tree-circular-buffer` is one of two crates on `tools/check-unsafe`
-(alongside `bf-tree-page`; see [build system](build-system.md#strict-by-default)),
+(alongside `bf-tree-leaf-node`; see [build system](build-system.md#strict-by-default)),
 with `unsafe` confined to `slab.rs`, `block.rs`, and `state.rs`. Safety rests
 on five invariants:
 
@@ -93,7 +93,7 @@ The state machine is exhaustively model-checked in
 
 ## Use in the tree
 
-Each tree owns one `CircularBuffer` inside `LeafMap`
+Each tree owns one `CircularBuffer` inside `LeafFrames`
 ([leaf storage](bf-tree-leaf-store.md)). Its size classes are the
 [mini-page ladder](bf-tree-mini-page.md#size-classes-and-the-admission-rule)
 plus the leaf page size `L` (`TreeConfig::leaf_capacity`) for cached full pages.
@@ -107,10 +107,10 @@ that leaf's lock.
 | Read/scan promotion | `Tree::promote` | Allocates clean `Full` block (no eviction). |
 | Write-driven merge | `Tree::keep_merged` | Allocates clean `Full` block for merged page (no eviction). |
 | Direct write | `Tree::place` | Mutates in place, sets `dirty`. |
-| Overflow | `LeafMap::release_full` | Writes back if dirty, frees block -> `Base`. |
+| Overflow | `LeafFrames::release_full` | Writes back if dirty, frees block -> `Base`. |
 | Eviction | `Tree::evict` | Writes back if dirty (else no I/O), frees block, retires claim. |
 | Relocation | `Tree::relocate` | Copies to fresh `Full` block at `tail`, preserves `dirty`. |
-| Checkpoint | `LeafMap::write_back` | Writes back dirty page, clears `dirty`; block stays. |
+| Checkpoint | `LeafFrames::write_back` | Writes back dirty page, clears `dirty`; block stays. |
 
 ### Eviction and second chance
 

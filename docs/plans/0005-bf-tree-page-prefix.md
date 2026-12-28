@@ -2,7 +2,7 @@
 
 **Status:** Completed
 
-**Design references:** [Shared BF-Tree pages](../design/bf-tree-pages.md).
+**Design references:** [Shared BF-Tree pages](../design/bf-tree-leaf-nodes.md).
 
 **Parent roadmap:** [BF-Tree implementation](0002-bf-tree-roadmap.md), milestone 2.
 

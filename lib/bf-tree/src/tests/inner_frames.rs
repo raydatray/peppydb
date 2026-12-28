@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::concurrent::with_watchdog;
-use crate::frames::{Frames, Image, Retry};
+use crate::inner_frames::{Image, InnerFrames, Retry};
 use bf_tree_inner_node::InnerNode;
 use bf_tree_node_id::{ChildRef, LeafId};
 
@@ -28,7 +28,7 @@ fn leaf(raw: u64) -> ChildRef {
 
 #[test]
 fn a_read_validates_until_a_publication() {
-    let frames = Frames::new(CAPACITY);
+    let frames = InnerFrames::new(CAPACITY);
     assert_eq!(frames.capacity(), CAPACITY);
     let id = frames.alloc(node_image(0));
     let frame = frames.get(id);
@@ -52,7 +52,7 @@ fn a_read_validates_until_a_publication() {
 
 #[test]
 fn an_unchanged_release_restores_the_version() {
-    let frames = Frames::new(CAPACITY);
+    let frames = InnerFrames::new(CAPACITY);
     let frame = frames.get(frames.alloc(node_image(0)));
     let (version, _) = frame.read(first).unwrap();
     let guard = frame.write();
@@ -64,7 +64,7 @@ fn an_unchanged_release_restores_the_version() {
 
 #[test]
 fn snapshots_see_the_published_image() {
-    let frames = Frames::new(CAPACITY);
+    let frames = InnerFrames::new(CAPACITY);
     let frame = frames.get(frames.alloc(node_image(3)));
     let before = frame.snapshot();
     frame.write().node_mut().try_insert(b"k", leaf(4)).unwrap();
@@ -75,7 +75,7 @@ fn snapshots_see_the_published_image() {
 #[test]
 fn writers_exclude_each_other() {
     with_watchdog(Duration::from_secs(60), || {
-        let frames = Frames::new(CAPACITY);
+        let frames = InnerFrames::new(CAPACITY);
         let frame = frames.get(frames.alloc(Image::new()));
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -103,7 +103,7 @@ fn writers_exclude_each_other() {
 #[test]
 fn validated_reads_hold_the_image_of_their_version() {
     with_watchdog(Duration::from_secs(60), || {
-        let frames = Frames::new(CAPACITY);
+        let frames = InnerFrames::new(CAPACITY);
         let frame = frames.get(frames.alloc(Image::new()));
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -153,7 +153,7 @@ fn validated_reads_hold_the_image_of_their_version() {
 
 #[test]
 fn dirty_tracking_follows_published_versions() {
-    let frames = Frames::new(CAPACITY);
+    let frames = InnerFrames::new(CAPACITY);
     let fresh = frames.alloc(node_image(1));
     let loaded = frames.alloc_persisted(node_image(2));
 

@@ -12,7 +12,7 @@ fn leaf(raw: u64) -> LeafId {
 
 #[test]
 fn entry_lock_is_at_most_64_bytes() {
-    assert!(size_of::<bf_tree_sync::RwLock<crate::leaf_map::LeafEntry>>() <= 64);
+    assert!(size_of::<bf_tree_sync::RwLock<crate::leaf_frames::LeafEntry>>() <= 64);
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn a_new_tree_stores_its_one_leaf_at_once() {
     // Leaf 0 + initial LeafTable chunk.
     assert_eq!(tree.leaves.store().page_count(), 2);
     let mut stored = stored_pages(&tree);
-    let page = Page::validate_bytes(&mut stored[0]).unwrap();
+    let page = LeafNode::validate_bytes(&mut stored[0]).unwrap();
     assert!(page.is_empty());
     assert_eq!(
         page.fences(),
@@ -43,17 +43,17 @@ fn a_fresh_map_over_the_store_serves_every_leaf() {
     tree.checkpoint().unwrap();
     let leaves = tree.leaf_count();
     assert!(leaves > 2);
-    let stored = tree.leaves.page_table().into_iter().flatten().count();
+    let stored = tree.leaves.page_numbers().into_iter().flatten().count();
     assert_eq!(stored, leaves);
     assert_eq!(stored_pages(&tree), copied_pages(&tree));
 
     // Map the store afresh, keeping the inner nodes.
-    let pages = tree.leaves.page_table();
+    let pages = tree.leaves.page_numbers();
     let store = tree.leaves.into_store();
     let tree = Tree::assemble(
         tree.config,
         tree.inner,
-        LeafMap::for_config(store, pages, &tree.config).unwrap(),
+        LeafFrames::for_config(store, pages, &tree.config).unwrap(),
         PersistedTables::empty(tree.config.leaf_capacity),
     );
     let key = 7u32.to_be_bytes();
@@ -92,7 +92,7 @@ fn unknown_and_freed_leaves_are_rejected_without_panicking() {
     let tree = Tree::assemble(
         tree.config,
         tree.inner,
-        LeafMap::for_config(store, [None], &tree.config).unwrap(),
+        LeafFrames::for_config(store, [None], &tree.config).unwrap(),
         PersistedTables::empty(tree.config.leaf_capacity),
     );
     assert_eq!(
@@ -109,7 +109,7 @@ fn corrupt_stored_leaves_are_reported_on_load() {
     let page_number = store.alloc().unwrap();
     let id = leaf(0);
     let mut bytes = vec![0; 256];
-    Page::init_with_fences(
+    LeafNode::init_with_fences(
         &mut bytes,
         Fences {
             lower: Fence::Unbounded,
@@ -124,7 +124,7 @@ fn corrupt_stored_leaves_are_reported_on_load() {
     let tree = Tree::assemble(
         config,
         Inner::new(config.inner_capacity, ChildRef::Leaf(id)),
-        LeafMap::for_config(Box::new(store), [Some(page_number)], &config).unwrap(),
+        LeafFrames::for_config(Box::new(store), [Some(page_number)], &config).unwrap(),
         PersistedTables::empty(config.leaf_capacity),
     );
     assert_eq!(
@@ -144,12 +144,12 @@ fn a_split_loads_the_left_leaf_from_the_store() {
     }
     tree.checkpoint().unwrap();
     // Map the store of the nearly full leaf afresh, then force a split.
-    let pages = tree.leaves.page_table();
+    let pages = tree.leaves.page_numbers();
     let store = tree.leaves.into_store();
     let tree = Tree::assemble(
         tree.config,
         tree.inner,
-        LeafMap::for_config(store, pages, &tree.config).unwrap(),
+        LeafFrames::for_config(store, pages, &tree.config).unwrap(),
         PersistedTables::empty(tree.config.leaf_capacity),
     );
 
@@ -215,7 +215,7 @@ impl PageStore for Counting {
     }
     fn write(&self, page_number: PageNumber, buf: &[u8]) -> Result<(), StoreError> {
         // Record the leaf the page belongs to, from its stamp.
-        let leaf = bf_tree_page::raw_header_stamps(buf)
+        let leaf = bf_tree_leaf_node::raw_header_stamps(buf)
             .and_then(|(_, leaf)| leaf)
             .expect("written pages are stamped");
         self.io.writes.lock().unwrap().push(leaf);
@@ -528,20 +528,23 @@ fn create_rejects_a_store_with_a_committed_state() {
 /// Every live leaf's stored page passes its checksum and names that leaf.
 fn assert_stamped(tree: &Tree) {
     let store = tree.store();
-    for (index, page_number) in tree.leaves.page_table().into_iter().enumerate() {
+    for (index, page_number) in tree.leaves.page_numbers().into_iter().enumerate() {
         let Some(page_number) = page_number else {
             continue;
         };
         let mut bytes = vec![0; store.page_size()];
         store.read(page_number, &mut bytes).unwrap();
-        assert!(bf_tree_page::verify_stored_checksum(&bytes), "leaf {index}");
-        let page = Page::validate_bytes(&mut bytes).unwrap();
+        assert!(
+            bf_tree_leaf_node::verify_stored_checksum(&bytes),
+            "leaf {index}"
+        );
+        let page = LeafNode::validate_bytes(&mut bytes).unwrap();
         assert_eq!(page.leaf(), Some(leaf(index as u64)));
     }
 }
 
 #[test]
-fn reopen_rebuilds_the_page_table_from_the_stamps() {
+fn reopen_restores_every_page_number() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pages.bf");
     let config = config(256, 128, 8, 16);
@@ -556,11 +559,11 @@ fn reopen_rebuilds_the_page_table_from_the_stamps() {
     tree.checkpoint().unwrap();
     assert!(tree.leaf_count() > 10);
     assert_stamped(&tree);
-    let before = tree.leaves.page_table();
+    let before = tree.leaves.page_numbers();
     drop(tree);
 
     let tree = Tree::open(Box::new(FileStore::open(&path).unwrap())).unwrap();
-    assert_eq!(tree.leaves.page_table(), before);
+    assert_eq!(tree.leaves.page_numbers(), before);
     assert_stamped(&tree);
     let all: Vec<_> = tree.iter().map(Result::unwrap).collect();
     assert_eq!(all, oracle.into_iter().collect::<Vec<_>>());

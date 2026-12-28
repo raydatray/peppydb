@@ -21,7 +21,7 @@ fn fences<'a>(lower: Option<&'a [u8]>, upper: Option<&'a [u8]>) -> Fences<&'a [u
     }
 }
 
-fn contents(page: &Page) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn contents(page: &LeafNode) -> Vec<(Vec<u8>, Vec<u8>)> {
     page.iter()
         .map(|record| {
             assert_eq!(
@@ -36,7 +36,7 @@ fn contents(page: &Page) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 fn base(capacity: usize, lower: &[u8], upper: &[u8], keys: &[&[u8]]) -> Vec<u8> {
     let mut bytes = vec![0; capacity];
-    let page = Page::init_with_fences(&mut bytes, fences(Some(lower), Some(upper))).unwrap();
+    let page = LeafNode::init_with_fences(&mut bytes, fences(Some(lower), Some(upper))).unwrap();
     for &key in keys {
         page.upsert(key, RecordState::Insert(b"base")).unwrap();
     }
@@ -46,12 +46,12 @@ fn base(capacity: usize, lower: &[u8], upper: &[u8], keys: &[&[u8]]) -> Vec<u8> 
 #[test]
 fn merges_apply_deletes_ignore_missing_and_keep_empty_batch_unchanged() {
     let mut bytes = base(256, b"a", b"z", &[b"b", b"d", b"f"]);
-    let page = Page::from_bytes_mut(&mut bytes);
+    let page = LeafNode::from_bytes_mut(&mut bytes);
     // Leave a hole; an empty batch must leave the page untouched.
     page.upsert(b"b".as_slice(), RecordState::Insert(b"x"))
         .unwrap();
     let before = bytes.clone();
-    Page::from_bytes_mut(&mut bytes)
+    LeafNode::from_bytes_mut(&mut bytes)
         .merge_batch_in_place([].into_iter())
         .unwrap();
     assert_eq!(bytes, before);
@@ -62,7 +62,7 @@ fn merges_apply_deletes_ignore_missing_and_keep_empty_batch_unchanged() {
         dead(b"e"),
         live(b"f", b"new"),
     ];
-    let page = Page::from_bytes_mut(&mut bytes);
+    let page = LeafNode::from_bytes_mut(&mut bytes);
     page.merge_batch_in_place(batch.iter().copied()).unwrap();
     assert_eq!(
         contents(page),
@@ -72,34 +72,34 @@ fn merges_apply_deletes_ignore_missing_and_keep_empty_batch_unchanged() {
             (b"f".to_vec(), b"new".to_vec()),
         ]
     );
-    Page::validate_bytes(&mut bytes).unwrap();
+    LeafNode::validate_bytes(&mut bytes).unwrap();
 }
 
 #[test]
 fn invalid_batches_and_split_errors_preserve_buffers() {
     let mut bytes = base(256, b"b", b"y", &[b"c"]);
     let before = bytes.clone();
-    let cases: [(&[RecordRef<'_>], PageError); 5] = [
+    let cases: [(&[RecordRef<'_>], LeafError); 5] = [
         (
             &[live(b"d", b"1"), live(b"c", b"1")],
-            PageError::InvalidBatch("batch keys are not strictly increasing"),
+            LeafError::InvalidBatch("batch keys are not strictly increasing"),
         ),
         (
             &[live(b"d", b"1"), dead(b"d")],
-            PageError::InvalidBatch("batch keys are not strictly increasing"),
+            LeafError::InvalidBatch("batch keys are not strictly increasing"),
         ),
-        (&[live(b"a", b"1")], PageError::KeyOutOfRange),
-        (&[live(b"", b"1")], PageError::EmptyKey),
+        (&[live(b"a", b"1")], LeafError::KeyOutOfRange),
+        (&[live(b"", b"1")], LeafError::EmptyKey),
         (
             &[RecordRef {
                 key: KeyRef::from(b"d".as_slice()),
                 state: RecordState::Cache(b"1"),
             }],
-            PageError::InvalidBatch("batch holds a clean record"),
+            LeafError::InvalidBatch("batch holds a clean record"),
         ),
     ];
     for (batch, error) in cases {
-        let page = Page::from_bytes_mut(&mut bytes);
+        let page = LeafNode::from_bytes_mut(&mut bytes);
         assert_eq!(page.merge_batch_in_place(batch.iter().copied()), Err(error));
         let mut right = [0xa5; 256];
         assert_eq!(
@@ -114,28 +114,28 @@ fn invalid_batches_and_split_errors_preserve_buffers() {
     // Wrong destination capacity and unfenced source.
     let mut wrong_right = [0xa5; 128];
     assert_eq!(
-        Page::from_bytes_mut(&mut bytes)
+        LeafNode::from_bytes_mut(&mut bytes)
             .merge_batch_split(&mut wrong_right, [live(b"d", b"1")].into_iter())
             .unwrap_err(),
-        PageError::CapacityMismatch
+        LeafError::CapacityMismatch
     );
     assert_eq!(wrong_right, [0xa5; 128]);
 
     let mut unfenced = vec![0; 256];
-    let page = Page::init(&mut unfenced).unwrap();
+    let page = LeafNode::init(&mut unfenced).unwrap();
     assert_eq!(
         page.merge_batch_in_place([live(b"a", b"1")].into_iter()),
-        Err(PageError::InvalidFences)
+        Err(LeafError::InvalidFences)
     );
 
     // Cannot split a single surviving record.
     let mut one = base(128, b"a", b"z", &[b"b"]);
     let mut right = [0xa5; 128];
     assert_eq!(
-        Page::from_bytes_mut(&mut one)
+        LeafNode::from_bytes_mut(&mut one)
             .merge_batch_split(&mut right, [live(b"b", b"2")].into_iter())
             .unwrap_err(),
-        PageError::CannotSplit
+        LeafError::CannotSplit
     );
     assert_eq!(right, [0xa5; 128]);
 }
@@ -144,7 +144,7 @@ fn invalid_batches_and_split_errors_preserve_buffers() {
 fn split_outputs_inherit_leaf_and_write_seq_and_clear_checksum() {
     let mut left = vec![0; 128];
     let mut right = vec![0; 128];
-    let page = Page::init_with_fences(&mut left, fences(None, None)).unwrap();
+    let page = LeafNode::init_with_fences(&mut left, fences(None, None)).unwrap();
     for key in [&b"a"[..], b"b", b"c"] {
         page.upsert(key, RecordState::Insert(b"0123456789"))
             .unwrap();
@@ -177,10 +177,10 @@ fn prefixes_are_recomputed_and_separator_tiles_fences() {
     let mut bytes = base(128, b"a", b"z", &[b"b", b"c"]);
     let value = [b'v'; 24];
     let batch = [live(b"d", &value), live(b"e", &value), live(b"f", &value)];
-    let page = Page::from_bytes_mut(&mut bytes);
+    let page = LeafNode::from_bytes_mut(&mut bytes);
     assert_eq!(
         page.merge_batch_in_place(batch.iter().copied()),
-        Err(PageError::PageFull)
+        Err(LeafError::NodeFull)
     );
 
     let mut right = vec![0; 128];
@@ -199,7 +199,7 @@ fn prefixes_are_recomputed_and_separator_tiles_fences() {
         left_fences.upper,
         Fence::Key(KeyRef::from(separator.as_slice()))
     );
-    let right_page = Page::validate_bytes(&mut right).unwrap();
+    let right_page = LeafNode::validate_bytes(&mut right).unwrap();
     let right_fences = right_page.fences().unwrap();
     assert_eq!(
         right_fences.lower,
@@ -209,11 +209,11 @@ fn prefixes_are_recomputed_and_separator_tiles_fences() {
         right_fences.upper,
         Fence::Key(KeyRef::from(b"z".as_slice()))
     );
-    Page::validate_bytes(&mut bytes).unwrap();
+    LeafNode::validate_bytes(&mut bytes).unwrap();
 
     // Recomputed prefixes shrink both outputs when fences share a prefix.
     let mut bytes = vec![0; 256];
-    let page = Page::init_with_fences(&mut bytes, fences(Some(b"k"), Some(b"l"))).unwrap();
+    let page = LeafNode::init_with_fences(&mut bytes, fences(Some(b"k"), Some(b"l"))).unwrap();
     assert_eq!(read_u16(page.as_bytes(), 6), 0);
     for key in [&b"k00"[..], b"k01", b"k90", b"k91"] {
         page.upsert(key, RecordState::Insert(b"v")).unwrap();
@@ -239,7 +239,7 @@ fn merges_agree_with_a_map() {
     for round in 0..rounds {
         let capacity = [128, 256, 512][round % 3];
         let mut bytes = vec![0; capacity];
-        let page = Page::init_with_fences(&mut bytes, fences(Some(b"k"), Some(b"kz"))).unwrap();
+        let page = LeafNode::init_with_fences(&mut bytes, fences(Some(b"k"), Some(b"kz"))).unwrap();
         let mut oracle = BTreeMap::new();
         for _ in 0..next(12) {
             let key = vec![b'k', b'a' + next(20) as u8];
@@ -281,7 +281,7 @@ fn merges_agree_with_a_map() {
         }
         let expected: Vec<_> = oracle.into_iter().collect();
 
-        let page = Page::from_bytes_mut(&mut bytes);
+        let page = LeafNode::from_bytes_mut(&mut bytes);
         match page.merge_batch_in_place(batch.iter().copied()) {
             Ok(()) => {
                 assert_eq!(contents(page), expected, "round {round}");
@@ -293,19 +293,19 @@ fn merges_agree_with_a_map() {
                         .sum();
                     assert_eq!(page.capacity() - page.free_bytes(), fence_bytes + records);
                 }
-                Page::validate_bytes(&mut bytes).unwrap();
+                LeafNode::validate_bytes(&mut bytes).unwrap();
             }
-            Err(PageError::PageFull) => {
+            Err(LeafError::NodeFull) => {
                 let mut right = vec![0; capacity];
                 match page.merge_batch_split(&mut right, batch.iter().copied()) {
                     Ok(split) => {
                         let mut all = contents(page);
                         all.extend(contents(split.right));
                         assert_eq!(all, expected, "round {round}");
-                        Page::validate_bytes(&mut bytes).unwrap();
-                        Page::validate_bytes(&mut right).unwrap();
+                        LeafNode::validate_bytes(&mut bytes).unwrap();
+                        LeafNode::validate_bytes(&mut right).unwrap();
                     }
-                    Err(PageError::CannotSplit) => {}
+                    Err(LeafError::CannotSplit) => {}
                     Err(error) => panic!("round {round}: {error}"),
                 }
             }
@@ -345,7 +345,7 @@ fn random_pages_split_exactly_as_the_calculator_predicts() {
         for &(lower, upper, start) in profiles_slice {
             for _ in 0..rounds {
                 let mut storage = vec![0; capacity];
-                let page = Page::init_with_fences(&mut storage, fences(lower, upper)).unwrap();
+                let page = LeafNode::init_with_fences(&mut storage, fences(lower, upper)).unwrap();
                 let max_value = capacity / 16;
                 let (key, value) = loop {
                     let suffix: Vec<u8> = (0..1 + next(8)).map(|_| b'a' + next(3) as u8).collect();
@@ -353,7 +353,7 @@ fn random_pages_split_exactly_as_the_calculator_predicts() {
                     let value = vec![next(256) as u8; next(max_value)];
                     match page.upsert(key.as_slice(), RecordState::Insert(&value)) {
                         Ok(_) => {}
-                        Err(PageError::PageFull) => break (key, value),
+                        Err(LeafError::NodeFull) => break (key, value),
                         Err(error) => panic!("{error}"),
                     }
                 };
@@ -378,7 +378,7 @@ fn random_pages_split_exactly_as_the_calculator_predicts() {
                         assert_eq!(page.len(), index);
                         assert_eq!(split.right.len(), merged_len - index);
                     }
-                    None => assert_eq!(result.unwrap_err(), PageError::CannotSplit),
+                    None => assert_eq!(result.unwrap_err(), LeafError::CannotSplit),
                 }
             }
         }

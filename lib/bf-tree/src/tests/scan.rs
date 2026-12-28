@@ -59,7 +59,11 @@ fn boundaries(tree: &Tree) -> Vec<Vec<u8>> {
                 .leaves
                 .page_copy(LeafId::new(index as u64).unwrap())
                 .unwrap();
-            match Page::validate_bytes(&mut bytes).unwrap().fences()?.lower {
+            match LeafNode::validate_bytes(&mut bytes)
+                .unwrap()
+                .fences()?
+                .lower
+            {
                 Fence::Key(key) => Some(key.to_vec()),
                 Fence::Unbounded => None,
             }
@@ -193,7 +197,7 @@ fn empty_leaves(tree: &Tree) -> usize {
                 .leaves
                 .page_copy(LeafId::new(index as u64).unwrap())
                 .unwrap();
-            Page::validate_bytes(&mut bytes).unwrap().is_empty()
+            LeafNode::validate_bytes(&mut bytes).unwrap().is_empty()
         })
         .count()
 }

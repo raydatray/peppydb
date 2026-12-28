@@ -8,7 +8,7 @@ mod model;
 mod unit;
 mod validate;
 
-impl Page {
+impl LeafNode {
     pub(crate) fn as_bytes(&self) -> Vec<u8> {
         self.as_atomic()
             .iter()

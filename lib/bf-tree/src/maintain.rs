@@ -9,11 +9,11 @@
 //! exclusive lock; reads hold only a shared lock, so they return a hint that
 //! is applied after the lock is released.
 
-use super::leaf_map::{LeafWrite, Locked, Residency, Scratch, WriteOutcome, with_scratch};
+use super::leaf_frames::{LeafWrite, Locked, Residency, Scratch, WriteOutcome, with_scratch};
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::{Claim, Kind, Victim};
+use bf_tree_leaf_node::RecordState;
 use bf_tree_node_id::LeafId;
-use bf_tree_page::RecordState;
 
 /// Cache maintenance that a read under the shared lock found worth doing.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -52,7 +52,7 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
                 lower: lower.map_or(Fence::Unbounded, Fence::Key),
                 upper: upper.map_or(Fence::Unbounded, Fence::Key),
             };
-            let page = Page::init_with_fences(&mut bytes, fences).unwrap();
+            let page = LeafNode::init_with_fences(&mut bytes, fences).unwrap();
             let mut keys = Vec::new();
             for step in 0..steps {
                 let key = key(&mut rng, prefix, 3);
@@ -82,7 +82,7 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
             if page.len() >= 2 {
                 let mut right = vec![0; capacity];
                 let mut left = bytes.clone();
-                let left_page = Page::from_bytes_mut(&mut left);
+                let left_page = LeafNode::from_bytes_mut(&mut left);
                 let pending = key(&mut rng, prefix, 3);
                 let in_range = lower.is_none_or(|lower| pending.as_slice() >= lower)
                     && upper.is_none_or(|upper| pending.as_slice() < upper);
@@ -105,7 +105,7 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
         }
     }
     let mut unfenced = vec![0; 128];
-    let page = Page::init(&mut unfenced).unwrap();
+    let page = LeafNode::init(&mut unfenced).unwrap();
     page.upsert(b"b", RecordState::Insert(b"1")).unwrap();
     page.upsert(b"a", RecordState::Insert(b"")).unwrap();
     pages.push(unfenced);
@@ -116,7 +116,7 @@ fn model_pages(seed: u64) -> Vec<Vec<u8>> {
 /// Exercise the trusted-bytes methods; any panic fails the test.
 fn exercise(bytes: &[u8]) {
     let mut copy = bytes.to_vec();
-    let page = Page::validate_bytes(&mut copy).unwrap();
+    let page = LeafNode::validate_bytes(&mut copy).unwrap();
     let records: Vec<_> = page.iter().collect();
     for record in &records {
         assert_eq!(page.get(&record.key.to_vec()), Some(*record));
@@ -126,14 +126,14 @@ fn exercise(bytes: &[u8]) {
     let _ = page.range(Some(b"a".as_slice()), Some(b"zz".as_slice()));
 
     let mut copy = bytes.to_vec();
-    let page = Page::from_bytes_mut(&mut copy);
+    let page = LeafNode::from_bytes_mut(&mut copy);
     page.compact();
     let _ = page.upsert(b"q", RecordState::Insert(b"v"));
     if let Some(record) = records.first() {
         let _ = page.remove(&record.key.to_vec());
     }
     assert!(
-        Page::validate_bytes(&mut copy).is_ok(),
+        LeafNode::validate_bytes(&mut copy).is_ok(),
         "mutation preserves validity"
     );
 }
@@ -174,12 +174,12 @@ fn corrupted_images_never_panic_and_accepted_images_are_safe() {
                 }
                 _ => image.truncate(rng.below(image.len() + 1)),
             }
-            match Page::validate_bytes(&mut image) {
+            match LeafNode::validate_bytes(&mut image) {
                 Ok(_) => {
                     accepted += 1;
                     exercise(&image);
                 }
-                Err(PageError::Corrupt(_)) => rejected += 1,
+                Err(LeafError::Corrupt(_)) => rejected += 1,
                 Err(other) => panic!("unexpected error {other:?}"),
             }
         }
@@ -197,7 +197,7 @@ fn fenced_fixture() -> Vec<u8> {
         lower: Fence::Key(b"ka".as_slice()),
         upper: Fence::Key(b"kz".as_slice()),
     };
-    let page = Page::init_with_fences(&mut bytes, fences).unwrap();
+    let page = LeafNode::init_with_fences(&mut bytes, fences).unwrap();
     page.upsert(b"kb", RecordState::Insert(b"1")).unwrap();
     page.upsert(b"km", RecordState::Insert(b"22")).unwrap();
     bytes
@@ -209,8 +209,8 @@ fn set_u16(bytes: &mut [u8], offset: usize, value: u16) {
 
 fn reason(bytes: &[u8]) -> &'static str {
     let mut copy = bytes.to_vec();
-    match Page::validate_bytes(&mut copy) {
-        Err(PageError::Corrupt(reason)) => reason,
+    match LeafNode::validate_bytes(&mut copy) {
+        Err(LeafError::Corrupt(reason)) => reason,
         other => panic!("expected a corrupt page, got {other:?}"),
     }
 }
@@ -218,7 +218,7 @@ fn reason(bytes: &[u8]) -> &'static str {
 #[test]
 fn each_check_rejects_its_targeted_corruption() {
     let mut valid = fenced_fixture();
-    assert!(Page::validate_bytes(&mut valid).is_ok());
+    assert!(LeafNode::validate_bytes(&mut valid).is_ok());
     // Slot 0 (lower fence) at 32, slot 1 (upper) at 40, records at 48 and 56.
     assert_eq!(read_u16(&valid, 32 + 6), u16::from_le_bytes(*b"ka"));
 
@@ -317,11 +317,11 @@ fn each_check_rejects_its_targeted_corruption() {
     assert_eq!(reason(&image), "record at or above the upper fence");
 
     let mut unfenced = vec![0; 64];
-    Page::init(&mut unfenced)
+    LeafNode::init(&mut unfenced)
         .unwrap()
         .upsert(b"a", RecordState::Insert(b""))
         .unwrap();
-    assert!(Page::validate_bytes(&mut unfenced).is_ok());
+    assert!(LeafNode::validate_bytes(&mut unfenced).is_ok());
     let mut image = unfenced.clone();
     set_u16(&mut image, 32 + 2, 0);
     assert_eq!(reason(&image), "empty record key");
@@ -333,14 +333,14 @@ fn each_check_rejects_its_targeted_corruption() {
 fn validate_allows_ref_bit_on_mini_pages_and_rejects_on_fenced_pages() {
     // Bit 15 of `ref_and_value_len` is the high bit of slot byte 5.
     let mut unfenced = vec![0; 128];
-    let page = Page::init(&mut unfenced).unwrap();
+    let page = LeafNode::init(&mut unfenced).unwrap();
     page.upsert(b"a", RecordState::Insert(b"1")).unwrap();
     assert!(page.get_marking(b"a").is_some());
-    assert!(Page::validate_bytes(&mut unfenced).is_ok());
+    assert!(LeafNode::validate_bytes(&mut unfenced).is_ok());
 
     // Finite fence slots (lower at 32, upper at 40) and records at 48 and 56.
     let mut valid = fenced_fixture();
-    assert!(Page::validate_bytes(&mut valid).is_ok());
+    assert!(LeafNode::validate_bytes(&mut valid).is_ok());
     for slot in [32, 40, 48, 56] {
         let mut image = valid.clone();
         image[slot + 5] |= 0x80;
@@ -363,12 +363,12 @@ fn zero_length_payloads_may_share_an_offset() {
     };
     for order in [[&b"kb"[..], b"k"], [b"k", b"kb"]] {
         let mut bytes = vec![0; 128];
-        let page = Page::init_with_fences(&mut bytes, fences).unwrap();
+        let page = LeafNode::init_with_fences(&mut bytes, fences).unwrap();
         for key in order {
             page.upsert(key, RecordState::Insert(b"")).unwrap();
         }
         assert!(
-            Page::validate_bytes(&mut bytes).is_ok(),
+            LeafNode::validate_bytes(&mut bytes).is_ok(),
             "insertion order {order:?}"
         );
     }
@@ -380,7 +380,7 @@ fn zero_length_payloads_may_share_an_offset() {
         lower: Fence::Unbounded,
         upper: Fence::Unbounded,
     };
-    let page = Page::init_with_fences(&mut left, unbounded).unwrap();
+    let page = LeafNode::init_with_fences(&mut left, unbounded).unwrap();
     for key in [&b"a"[..], b"k", b"kb", b"kc"] {
         page.upsert(key, RecordState::Insert(b"")).unwrap();
     }
@@ -388,8 +388,8 @@ fn zero_length_payloads_may_share_an_offset() {
         .merge_batch_split(&mut right, [live(b"ka", b"")].into_iter())
         .unwrap();
     let mut right = split.right.as_bytes();
-    Page::validate_bytes(&mut right).unwrap();
-    assert!(Page::validate_bytes(&mut left).is_ok());
+    LeafNode::validate_bytes(&mut right).unwrap();
+    assert!(LeafNode::validate_bytes(&mut left).is_ok());
 }
 
 #[test]
@@ -400,14 +400,17 @@ fn check_header_accepts_every_fenced_model_page() {
         .chain([fenced_fixture()])
         .filter(|bytes| {
             let mut copy = bytes.clone();
-            Page::validate_bytes(&mut copy).unwrap().fences().is_some()
+            LeafNode::validate_bytes(&mut copy)
+                .unwrap()
+                .fences()
+                .is_some()
         })
         .collect();
     assert!(pages.len() >= 4);
     for bytes in &pages {
         let mut copy = bytes.clone();
         let len = copy.len();
-        let page = Page::check_header(&mut copy, len).unwrap();
+        let page = LeafNode::check_header(&mut copy, len).unwrap();
         assert_eq!(page.as_bytes(), *bytes);
     }
 }
@@ -416,13 +419,13 @@ fn check_header_accepts_every_fenced_model_page() {
 fn check_header_rejects_bad_headers_without_panicking() {
     let header_error = |bytes: &[u8], capacity: usize| {
         let mut copy = bytes.to_vec();
-        match Page::check_header(&mut copy, capacity) {
-            Err(PageError::Corrupt(reason)) => reason,
+        match LeafNode::check_header(&mut copy, capacity) {
+            Err(LeafError::Corrupt(reason)) => reason,
             other => panic!("expected a corrupt header, got {other:?}"),
         }
     };
     let mut valid = fenced_fixture();
-    assert!(Page::check_header(&mut valid, 128).is_ok());
+    assert!(LeafNode::check_header(&mut valid, 128).is_ok());
 
     assert_eq!(
         header_error(&[0; 128], 128),
@@ -446,7 +449,7 @@ fn check_header_rejects_bad_headers_without_panicking() {
     );
 
     let mut unfenced = vec![0; 128];
-    Page::init(&mut unfenced)
+    LeafNode::init(&mut unfenced)
         .unwrap()
         .upsert(b"a", RecordState::Insert(b"1"))
         .unwrap();
@@ -482,7 +485,7 @@ fn check_header_never_panics_on_corrupted_fenced_pages() {
             };
             image[index] ^= 1 << rng.below(8);
         }
-        if Page::check_header(&mut image, 128).is_ok() {
+        if LeafNode::check_header(&mut image, 128).is_ok() {
             accepted += 1;
         }
     }

@@ -124,10 +124,10 @@ they clamp counts and offsets so `FromBytes` views over arbitrary bytes never
 panic or read out of bounds.
 
 Optimistic latch coupling (OLC) and version words live **outside** `InnerNode`
-in `bf-tree`'s `Frames` ([concurrency](bf-tree-concurrency.md#frames)): readers
+in `bf-tree`'s `InnerFrames` ([concurrency](bf-tree-concurrency.md#frames)): readers
 descend lock-free over immutable 4 KiB `Arc<Image>` snapshots and validate the
 parent frame's version after reading each child reference, while writers mutate
-private copies on splits. `Frames` also records which nodes changed since the last
+private copies on splits. `InnerFrames` also records which nodes changed since the last
 commit, so checkpoints write only those to fresh pages, and `Tree::open`
 reloads every node verbatim ([persistence](bf-tree-persistence.md#the-cut)).
 

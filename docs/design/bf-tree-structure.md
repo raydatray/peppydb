@@ -1,7 +1,7 @@
 # BF-Tree structure
 
 `Tree` composes [inner nodes](bf-tree-inner-nodes.md) and fenced
-[leaf pages](bf-tree-pages.md) into an ordered map from nonempty byte keys to
+[leaf pages](bf-tree-leaf-nodes.md) into an ordered map from nonempty byte keys to
 byte values. This document records the tree-level guarantees: how routing and
 fences agree, when nodes split, which keys and values the tree admits, and how
 scans move between leaves.
@@ -36,10 +36,10 @@ flowchart TD
   marks a leaf root). A new tree is one leaf with unbounded fences, as
   upstream's root-is-leaf flag allows. The first leaf split creates the first
   inner node. The root word changes only by root growth, to a new frame.
-- Every leaf is a fenced `Page`. Every leaf is at the same depth.
+- Every leaf is a fenced `LeafNode`. Every leaf is at the same depth.
 - Inner nodes store no interval. Leaf fences are the only place the key-space
   partition is stored a second time, so they make the structure self-checking.
-- Inner nodes live in frames (`lib/bf-tree/src/frames.rs`), addressed
+- Inner nodes live in frames (`lib/bf-tree/src/inner_frames.rs`), addressed
   by dense `InnerId`s. Each frame holds a version word and an immutable
   4 KiB image of the node; a writer publishes a new image instead of
   changing the old one. Frames are never freed, so an ID is never reused.
@@ -49,9 +49,9 @@ flowchart TD
   ([persistence](bf-tree-persistence.md#node-tables-and-inner-nodes)). The
   [concurrency design](bf-tree-concurrency.md#frames) records the frame
   protocol ([plan 0016](../plans/0016-bf-tree-concurrency.md)).
-- Leaves live in a `PageStore` behind the `LeafMap`, described in
+- Leaves live in a `PageStore` behind the `LeafFrames`, described in
   [leaf storage](bf-tree-leaf-store.md). A `LeafId` is a stable leaf
-  identity. The `LeafMap` maps it to the page number of the leaf's stored
+  identity. The `LeafFrames` maps it to the page number of the leaf's stored
   page, and the page names its leaf in its header
   ([persistence](bf-tree-persistence.md)). A leaf's mini-page, if any, is
   reached through its entry. An access that needs the base page loads it
@@ -69,12 +69,12 @@ validates the node above it. Under concurrency a route becomes stale if the
 routed leaf splits between the descent and the leaf lock. The
 [route, lock, validate, retry protocol](bf-tree-concurrency.md#route-lock-validate-retry)
 detects this and routes again. A point read looks the key up in the base page or a full page with
-`Page::get`, which binary-searches directly without decoding fences (see
-[shared pages](bf-tree-pages.md#preview-first-search)). Blind writes load no
+`LeafNode::get`, which binary-searches directly without decoding fences (see
+[shared pages](bf-tree-leaf-nodes.md#preview-first-search)). Blind writes load no
 base page, so `check_invariants` and merge validation check that every
 buffered key lies within its leaf's fences.
 
-Both split primitives, `Page::merge_batch_split` for leaves (called through
+Both split primitives, `LeafNode::merge_batch_split` for leaves (called through
 the mini-page crate's `LeafMut::merge_split`) and
 `InnerNode::split_with_insert` for inner nodes, write the right output into
 a separate buffer, return the separator, and leave `self` as the left
@@ -102,7 +102,7 @@ in detail.
 
 Under the leaf's X lock (taken by `with_leaf_write`), the write:
 
-1. Calls `LeafMap::buffer`, which creates, grows, or applies into the
+1. Calls `LeafFrames::buffer`, which creates, grows, or applies into the
    leaf's mini-page without reading the base page. If that buffers the
    record, the write is done.
 2. On `NeedsMerge` (the mini-page is full at the largest class), calls
@@ -117,7 +117,7 @@ Under the leaf's X lock (taken by `with_leaf_write`), the write:
 
 ```mermaid
 flowchart TD
-    A[route, X-lock leaf, validate route] --> B["LeafMap::buffer"]
+    A[route, X-lock leaf, validate route] --> B["LeafFrames::buffer"]
     B -->|buffered| Z[unlock leaf]
     B -->|NeedsMerge| C[load_base into scratch]
     C --> D{merge_fits}
@@ -135,7 +135,7 @@ flowchart TD
 Every split is therefore a merge split: a leaf splits only when its base
 page plus its full mini-page do not fit one page. A merge applies a
 tombstone by removing the base key, so tombstones never reach a base page.
-When the circular buffer is full, `LeafMap::buffer` returns `None`. The
+When the circular buffer is full, `LeafFrames::buffer` returns `None`. The
 write drops every guard, evicts with `make_room`, and routes again; no
 circular-buffer error reaches the caller. Eviction merges a victim's
 mini-page through the same `merge_leaf`, so an eviction can also split a
@@ -147,7 +147,7 @@ mini-page to the tail if it has aged into the second-chance region (see
 
 `split_leaf` runs while the caller holds X on the reachable left leaf:
 
-1. `LeafMap::alloc` takes a fresh leaf ID from its atomic counter and
+1. `LeafFrames::alloc` takes a fresh leaf ID from its atomic counter and
    returns the right leaf under X. No separator names it yet, and it has no
    stored page until step 3.
 2. The merge closure (`LeafMut::merge_split` over the base page and the
@@ -166,7 +166,7 @@ mini-page to the tail if it has aged into the second-chance region (see
 6. The right leaf's guard drops, and then the left leaf's guard drops.
 
 If the merge, a write, or the install fails after step 1,
-`LeafMap::discard` gives up the fresh leaf ID and, if the right page was
+`LeafFrames::discard` gives up the fresh leaf ID and, if the right page was
 written, zeroes and frees it. A written but unreachable right page would
 overlap its left neighbour at the next `open`. `merge_leaf` then
 puts the mini-page back into the left leaf's entry, so no buffered record
@@ -202,7 +202,7 @@ underflow: an empty leaf keeps its fences and stays reachable. Base pages
 hold no tombstones; mini-pages do.
 
 All key and value limit checks precede any node access. Internal errors from
-nodes (`TreeError::Page` and `TreeError::Inner`) indicate tree bugs. The
+nodes (`TreeError::Leaf` and `TreeError::Inner`) indicate tree bugs. The
 merge works on a scratch copy, so an error before `write_through` leaves the
 store unchanged, and the mini-page stays in the entry. Under the admission
 rule a split error is unreachable.

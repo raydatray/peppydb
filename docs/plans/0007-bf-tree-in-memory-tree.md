@@ -3,7 +3,7 @@
 **Status:** Completed
 
 **Design references:** [Project direction](../design/architecture.md),
-[shared pages and logical keys](../design/bf-tree-pages.md),
+[shared pages and logical keys](../design/bf-tree-leaf-nodes.md),
 [inner nodes](../design/bf-tree-inner-nodes.md),
 [tree structure](../design/bf-tree-structure.md).
 
@@ -489,7 +489,7 @@ baseline for later comparison with upstream; it is informational, not a gate.
 - [x] Diff 5: write path.
 - [x] Diff 6: scan.
 - [x] Diff 7: model tests and documentation.
-- [x] Update `docs/design/bf-tree-pages.md`, `bf-tree-inner-nodes.md`, and add
+- [x] Update `docs/design/bf-tree-leaf-nodes.md`, `bf-tree-inner-nodes.md`, and add
   `docs/design/bf-tree-structure.md`; tick the roadmap.
 
 ### Verification outcomes

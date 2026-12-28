@@ -14,8 +14,8 @@ mod crash;
 mod damage;
 mod disk;
 mod evict;
-mod frames;
 mod full;
+mod inner_frames;
 mod logged;
 mod model;
 mod open;
@@ -75,7 +75,7 @@ fn empty_tree() -> Tree {
             config.inner_capacity,
             ChildRef::Leaf(LeafId::new(0).unwrap()),
         ),
-        LeafMap::for_config(Box::new(store), [], &config).unwrap(),
+        LeafFrames::for_config(Box::new(store), [], &config).unwrap(),
         PersistedTables::empty(config.leaf_capacity),
     )
 }
@@ -113,9 +113,9 @@ fn add_leaf(
         upper: upper.map_or(Fence::Unbounded, Fence::Key),
     };
     let mut bytes = vec![0; tree.config.leaf_capacity];
-    let page = Page::init_with_fences(&mut bytes, fences).unwrap();
+    let page = LeafNode::init_with_fences(&mut bytes, fences).unwrap();
     for key in keys {
-        page.upsert(key, bf_tree_page::RecordState::Insert(&value_of(key)))
+        page.upsert(key, bf_tree_leaf_node::RecordState::Insert(&value_of(key)))
             .unwrap();
     }
     tree.leaves.overwrite(id, &mut bytes).unwrap();
@@ -163,8 +163,8 @@ fn three_level() -> Tree {
 /// Stamp raw page bytes with `leaf` and seal their checksum, as
 /// `write_through` does, for fixtures that write the store directly.
 fn stamp(bytes: &mut [u8], leaf: u64) {
-    let seq = bf_tree_page::raw_header_stamps(bytes).map_or(0, |(seq, _)| seq);
-    let page = Page::from_bytes_mut(bytes);
+    let seq = bf_tree_leaf_node::raw_header_stamps(bytes).map_or(0, |(seq, _)| seq);
+    let page = LeafNode::from_bytes_mut(bytes);
     page.seal(LeafId::new(leaf).unwrap(), seq).unwrap();
 }
 

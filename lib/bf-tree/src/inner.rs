@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use super::TreeError;
-use super::frames::{FrameWrite, Frames, Image, Retry, Snapshot};
+use super::inner_frames::{FrameWrite, Image, InnerFrames, Retry, Snapshot};
 use bf_tree_inner_node::{InnerError, InnerNode};
 use bf_tree_node_id::{ChildRef, InnerId, LeafId};
 use bf_tree_sync::atomic::{AtomicU64, Ordering};
@@ -54,7 +54,7 @@ pub(super) enum Anchor {
 #[derive(Debug)]
 pub(super) struct Inner {
     root: AtomicU64,
-    frames: Frames,
+    frames: InnerFrames,
     /// Held while the root word is replaced. Readers never take it.
     root_grow: Mutex<()>,
 }
@@ -70,7 +70,7 @@ impl Inner {
     pub(super) fn new(capacity: usize, root: ChildRef) -> Self {
         Self {
             root: AtomicU64::new(pack(root)),
-            frames: Frames::new(capacity),
+            frames: InnerFrames::new(capacity),
             root_grow: Mutex::new(()),
         }
     }
@@ -80,7 +80,7 @@ impl Inner {
     }
 
     #[cfg(test)]
-    pub(super) fn frames(&self) -> &Frames {
+    pub(super) fn frames(&self) -> &InnerFrames {
         &self.frames
     }
 

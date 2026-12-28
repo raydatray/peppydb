@@ -3,7 +3,7 @@
 use super::store::{counting, stored_pages};
 use super::*;
 use crate::evict::Eviction;
-use crate::leaf_map::{Locked, Residency};
+use crate::leaf_frames::{Locked, Residency};
 use crate::maintain::Hint;
 
 /// Record mode: every base-served read caches.

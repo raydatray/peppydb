@@ -1,6 +1,6 @@
 //! A BF-Tree of fenced base leaves over a page store.
 //!
-//! The tree routes through [`InnerNode`]s to fenced leaf [`Page`]s. It starts
+//! The tree routes through [`InnerNode`]s to fenced leaf [`LeafNode`]s. It starts
 //! as one unbounded leaf; the first leaf split creates the first inner node.
 //! Every leaf is at the same depth and has its own reader-writer lock. Writes
 //! buffer blindly into the leaf's in-memory mini-page, which merges into the
@@ -34,10 +34,10 @@ use std::collections::HashMap;
 
 use bf_tree_circular_buffer::CircularBuffer;
 use bf_tree_inner_node::{HEADER_BYTES, InnerNode, entry_size};
+use bf_tree_leaf_node::{Fence, Fences, LeafNode};
 use bf_tree_mini_page::SizeClasses;
 use bf_tree_node_id::ChildRef;
 use bf_tree_node_table::{NodeTable, NodeTableError};
-use bf_tree_page::{Fence, Fences, Page};
 use bf_tree_store::AlignedBuf;
 use bf_tree_sync::Mutex;
 use bf_tree_sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -46,8 +46,8 @@ use zerocopy::FromBytes;
 // Types from the internal crates that appear in this crate's public API, so
 // that callers need no other dependency. Other items stay internal.
 pub use bf_tree_inner_node::InnerError;
+pub use bf_tree_leaf_node::LeafError;
 pub use bf_tree_node_id::LeafId;
-pub use bf_tree_page::PageError;
 pub use bf_tree_store::{PageNumber, PageStore, State, StoreError, Superblock};
 pub use bf_tree_store_file::{FileStore, Io};
 pub use bf_tree_store_mem::MemStore;
@@ -56,11 +56,11 @@ pub use bf_tree_store_sim::{CommitFault, SimImage, SimStore, WriteCrash};
 
 mod apply;
 mod evict;
-mod frames;
 mod inner;
+mod inner_frames;
 #[cfg(test)]
 mod invariants;
-mod leaf_map;
+mod leaf_frames;
 mod maintain;
 mod open;
 mod policy;
@@ -73,7 +73,7 @@ pub use apply::{CommitPoint, Entry, Log, LogError, Op};
 use inner::Inner;
 #[cfg(test)]
 pub use invariants::InvariantError;
-use leaf_map::{LeafMap, Locked, Residency, with_scratch};
+use leaf_frames::{LeafFrames, Locked, Residency, with_scratch};
 use policy::Policy;
 pub use scan::Scan;
 
@@ -174,7 +174,7 @@ impl TreeConfig {
     /// merge. Inner nodes need `16 + max(K - 4, 0) <= (I - 16) / 2`, and the
     /// circular-buffer budget must be valid.
     pub fn validate(&self) -> Result<(), TreeError> {
-        Page::check_capacity(self.leaf_capacity)
+        LeafNode::check_capacity(self.leaf_capacity)
             .map_err(|_| TreeError::InvalidConfig("leaf capacity is not a valid page capacity"))?;
 
         InnerNode::check_capacity(self.inner_capacity).map_err(|_| {
@@ -324,7 +324,7 @@ pub enum TreeError {
     TooManyLeaves,
     /// A leaf operation failed unexpectedly. This indicates a tree bug.
     #[error("internal leaf error: {0}")]
-    Page(#[from] PageError),
+    Leaf(#[from] LeafError),
     /// An inner-node operation failed unexpectedly. This indicates a tree bug.
     #[error("internal inner-node error: {0}")]
     Inner(#[from] InnerError),
@@ -420,7 +420,7 @@ impl PersistedTables {
 pub struct Tree {
     config: TreeConfig,
     inner: Inner,
-    leaves: LeafMap,
+    leaves: LeafFrames,
     policy: Policy,
     /// A sync or commit failed; see [`StoreFailurePolicy`].
     store_failed: AtomicBool,
@@ -718,7 +718,7 @@ impl Tree {
 
     /// Build an empty tree on an empty store that already describes `config`.
     fn with_store(config: TreeConfig, store: Box<dyn PageStore>) -> Result<Self, TreeError> {
-        let leaves = LeafMap::for_config(store, [], &config)?;
+        let leaves = LeafFrames::for_config(store, [], &config)?;
         let unbounded = Fences {
             lower: Fence::Unbounded,
             upper: Fence::Unbounded,
@@ -726,7 +726,7 @@ impl Tree {
         let root = {
             let leaf = leaves.alloc()?;
             let mut bytes = bf_tree_store::AlignedBuf::zeroed(config.leaf_capacity);
-            Page::init_with_fences(&mut bytes, unbounded)?;
+            LeafNode::init_with_fences(&mut bytes, unbounded)?;
             leaves.write_through(&mut [(leaf.id(), &mut bytes)])?;
             leaf.id()
         };
@@ -749,7 +749,7 @@ impl Tree {
     fn assemble(
         config: TreeConfig,
         inner: Inner,
-        leaves: LeafMap,
+        leaves: LeafFrames,
         tables: PersistedTables,
     ) -> Self {
         Self {

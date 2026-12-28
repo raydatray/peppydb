@@ -202,7 +202,7 @@ the completed concurrent, larger-than-memory engine.
 
 Add links to later stack plans as they are drafted. Mark a milestone complete
 only when its behavior and verification are delivered. The
-[shared-page design](../design/bf-tree-pages.md) records the implemented contract.
+[shared-page design](../design/bf-tree-leaf-nodes.md) records the implemented contract.
 Plan 0004 is complete, including independent mixed-operation models and workspace
 verification. [Plan 0005](0005-bf-tree-page-prefix.md) is complete: pages store a
 fence-derived prefix once and expose borrowed logical keys. Milestone 2 is

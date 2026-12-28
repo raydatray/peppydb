@@ -1,7 +1,7 @@
 //! The second chance: aging blocks are copied to the tail on access.
 
 use super::*;
-use crate::leaf_map::Locked;
+use crate::leaf_frames::Locked;
 
 fn with_percent(percent: u8) -> TreeConfig {
     TreeConfig {

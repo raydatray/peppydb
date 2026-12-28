@@ -1,16 +1,16 @@
 //! Packed slotted pages backed by caller-owned storage.
 //!
 //! ```
-//! use bf_tree_page::{Page, RecordState};
+//! use bf_tree_leaf_node::{LeafNode, RecordState};
 //!
 //! let mut storage = [0; 128];
-//! let page = Page::init(&mut storage).unwrap();
+//! let page = LeafNode::init(&mut storage).unwrap();
 //! page.upsert(b"30", RecordState::Insert(b"cat")).unwrap();
 //! page.upsert(b"10", RecordState::Insert(b"dog")).unwrap();
 //! page.upsert(b"20", RecordState::Insert(b"owl")).unwrap();
 //!
 //! // Reads need only a shared reference.
-//! let page: &Page = page;
+//! let page: &LeafNode = page;
 //! assert_eq!(page.get(b"20").unwrap().state, RecordState::Insert(b"owl"));
 //!
 //! // Keys are borrowed logical views; materialize them only when needed.
@@ -52,14 +52,14 @@ use layout::{
     COUNT_MASK, HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, LOW_INFINITY, MAX_KEY_LEN, MAX_VALUE_LEN,
     NO_LEAF, SLOT_BYTES, Slot,
 };
-pub use layout::{Fence, Fences, Page, RecordKind, RecordRef, RecordState};
+pub use layout::{Fence, Fences, LeafNode, RecordKind, RecordRef, RecordState};
 pub use merge::{LeafSplit, Merge};
 use validate::checksum;
 pub use validate::{raw_header_stamps, verify_stored_checksum};
 
 /// An operation rejected before changing any page bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum PageError {
+pub enum LeafError {
     #[error("page capacity must be a multiple of 64 from 64 through 4096 bytes")]
     InvalidCapacity,
     #[error("key must not be empty")]
@@ -68,7 +68,7 @@ pub enum PageError {
     RecordTooLarge,
     /// The current physical path needs more contiguous space than is available.
     #[error("page has insufficient free space for the record")]
-    PageFull,
+    NodeFull,
     #[error("finite page fences must satisfy lower < upper")]
     InvalidFences,
     #[error("fence slots and keys do not fit in the page")]
@@ -84,7 +84,7 @@ pub enum PageError {
     /// A merge batch is unsorted or holds a clean record.
     #[error("invalid merge batch: {0}")]
     InvalidBatch(&'static str),
-    /// Stored bytes failed [`Page::validate`]; the reason names the first
+    /// Stored bytes failed [`LeafNode::validate`]; the reason names the first
     /// check that failed.
     #[error("corrupt page: {0}")]
     Corrupt(&'static str),
@@ -102,11 +102,11 @@ pub enum UpsertOutcome {
     Skipped,
 }
 
-impl Page {
+impl LeafNode {
     /// Zero the buffer and initialize an empty unfenced page that borrows it.
     ///
     /// Invalid capacities leave the supplied buffer unchanged.
-    pub fn init(bytes: &mut [u8]) -> Result<&mut Self, PageError> {
+    pub fn init(bytes: &mut [u8]) -> Result<&mut Self, LeafError> {
         let capacity = bytes.len();
         Self::check_capacity(capacity)?;
 
@@ -135,7 +135,7 @@ impl Page {
     pub fn init_with_fences<'b>(
         bytes: &'b mut [u8],
         fences: Fences<&[u8]>,
-    ) -> Result<&'b mut Self, PageError> {
+    ) -> Result<&'b mut Self, LeafError> {
         Self::init_fenced(
             bytes,
             Fences {
@@ -145,9 +145,9 @@ impl Page {
         )
     }
 
-    pub fn check_capacity(capacity: usize) -> Result<(), PageError> {
+    pub fn check_capacity(capacity: usize) -> Result<(), LeafError> {
         if !(64..=4096).contains(&capacity) || !capacity.is_multiple_of(64) {
-            return Err(PageError::InvalidCapacity);
+            return Err(LeafError::InvalidCapacity);
         }
 
         Ok(())
@@ -249,14 +249,14 @@ impl Page {
     /// Borrow records in `[start, end)` using two lower-bound searches.
     ///
     /// `None` is unbounded; an empty byte slice is a finite bound. Equal bounds
-    /// yield an empty iterator; reversed bounds return [`PageError::InvalidRange`].
+    /// yield an empty iterator; reversed bounds return [`LeafError::InvalidRange`].
     /// Bounds may extend beyond page fences. The result borrows only the page,
     /// includes every record state, and takes `O(log n + output)` comparisons.
-    pub fn range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Iter<'_>, PageError> {
+    pub fn range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Iter<'_>, LeafError> {
         if let (Some(start), Some(end)) = (start, end)
             && start > end
         {
-            return Err(PageError::InvalidRange);
+            return Err(LeafError::InvalidRange);
         }
 
         let bound = |key: &[u8]| self.search(key).unwrap_or_else(|index| index);
@@ -280,7 +280,7 @@ impl Page {
         &mut self,
         key: &[u8],
         state: RecordState<'_>,
-    ) -> Result<UpsertOutcome, PageError> {
+    ) -> Result<UpsertOutcome, LeafError> {
         self.upsert_if(key, state, |_| true)
     }
 
@@ -292,7 +292,7 @@ impl Page {
         key: &[u8],
         state: RecordState<'_>,
         should_replace: impl FnOnce(RecordKind) -> bool,
-    ) -> Result<UpsertOutcome, PageError> {
+    ) -> Result<UpsertOutcome, LeafError> {
         let needed = self.record_size(key, state)?;
         let record = match self.search(key) {
             Ok(record) => record,
@@ -318,7 +318,7 @@ impl Page {
             let payload_len = needed - SLOT_BYTES;
             let free = self.free_bytes();
             if payload_len > free {
-                return Err(PageError::PageFull);
+                return Err(LeafError::NodeFull);
             }
 
             let end = HEADER_BYTES + self.slot_count() * SLOT_BYTES + free;
@@ -346,10 +346,10 @@ impl Page {
     ///
     /// Use this only on a complete base or full page. On a mini-page, erasing a
     /// key lets reads fall through to an older copy on the base page; buffer
-    /// [`RecordState::Delete`] with [`Page::upsert`] instead.
+    /// [`RecordState::Delete`] with [`LeafNode::upsert`] instead.
     ///
-    /// Frees the slot immediately; the payload becomes reclaimable by [`Page::compact`].
-    pub fn remove(&mut self, key: &[u8]) -> Result<bool, PageError> {
+    /// Frees the slot immediately; the payload becomes reclaimable by [`LeafNode::compact`].
+    pub fn remove(&mut self, key: &[u8]) -> Result<bool, LeafError> {
         self.check_key(key)?;
 
         let Ok(index) = self.search(key) else {
@@ -386,7 +386,7 @@ impl Page {
         let mut scratch = [0; 4096];
         scratch[..HEADER_BYTES].copy_from_slice(&self.as_bytes_mut()[..HEADER_BYTES]);
 
-        let destination = Page::from_bytes_mut(&mut scratch[..capacity]);
+        let destination = LeafNode::from_bytes_mut(&mut scratch[..capacity]);
 
         self.pack_payloads_into(destination);
         self.as_bytes_mut()
@@ -398,11 +398,11 @@ impl Page {
     /// Stamp `leaf` and `write_seq` into the header and store the page's
     /// CRC32C checksum. Rejects leaf IDs beyond 32 bits without mutating the
     /// page. Call as the last mutation before writing a base page to the store.
-    pub fn seal(&mut self, leaf: LeafId, write_seq: u64) -> Result<(), PageError> {
+    pub fn seal(&mut self, leaf: LeafId, write_seq: u64) -> Result<(), LeafError> {
         let raw = u32::try_from(leaf.raw())
             .ok()
             .filter(|&raw| raw != NO_LEAF)
-            .ok_or(PageError::LeafIdTooLarge)?;
+            .ok_or(LeafError::LeafIdTooLarge)?;
 
         let header = self.header_mut();
         header.leaf.set(raw);
@@ -417,7 +417,7 @@ impl Page {
     pub(crate) fn init_fenced<'b>(
         bytes: &'b mut [u8],
         fences: Fences<KeyRef<'_>>,
-    ) -> Result<&'b mut Self, PageError> {
+    ) -> Result<&'b mut Self, LeafError> {
         Self::check_capacity(bytes.len())?;
 
         let prefix_len = Self::fence_prefix_len(fences)?;
@@ -426,13 +426,13 @@ impl Page {
         let lower_len = fences.lower.key().map_or(0, KeyRef::len);
         let upper_len = fences.upper.key().map_or(0, KeyRef::len);
         if lower_len > MAX_KEY_LEN || upper_len > MAX_KEY_LEN {
-            return Err(PageError::FencesTooLarge);
+            return Err(LeafError::FencesTooLarge);
         }
 
         let upper_stored = upper_len - prefix_len;
         let needed = 2 * SLOT_BYTES + lower_len + upper_stored;
         if needed > bytes.len() - HEADER_BYTES {
-            return Err(PageError::FencesTooLarge);
+            return Err(LeafError::FencesTooLarge);
         }
 
         // Validation is complete; from here on, the buffer changes.
@@ -498,18 +498,18 @@ impl Page {
         &self,
         key: impl Into<KeyRef<'k>>,
         state: RecordState<'_>,
-    ) -> Result<usize, PageError> {
+    ) -> Result<usize, LeafError> {
         let key = key.into();
         self.check_key(key)?;
 
         let value_len = state.value().map_or(0, <[u8]>::len);
         if key.len() > MAX_KEY_LEN || value_len > MAX_VALUE_LEN {
-            return Err(PageError::RecordTooLarge);
+            return Err(LeafError::RecordTooLarge);
         }
 
         let size = SLOT_BYTES + (key.len() - self.prefix_len()) + value_len;
         if size > self.record_capacity() {
-            return Err(PageError::RecordTooLarge);
+            return Err(LeafError::RecordTooLarge);
         }
 
         Ok(size)
@@ -530,13 +530,13 @@ impl Page {
     }
 
     /// The longest common prefix of two finite fences, or 0 if either is unbounded.
-    fn fence_prefix_len(fences: Fences<KeyRef<'_>>) -> Result<usize, PageError> {
+    fn fence_prefix_len(fences: Fences<KeyRef<'_>>) -> Result<usize, LeafError> {
         let (Fence::Key(lower), Fence::Key(upper)) = (fences.lower, fences.upper) else {
             return Ok(0);
         };
 
         if lower >= upper {
-            return Err(PageError::InvalidFences);
+            return Err(LeafError::InvalidFences);
         }
 
         Ok(lower
@@ -570,17 +570,17 @@ impl Page {
     }
 
     /// Reject empty and out-of-range keys. Out-of-range keys are errors, not misses.
-    fn check_key<'k>(&self, key: impl Into<KeyRef<'k>>) -> Result<(), PageError> {
+    fn check_key<'k>(&self, key: impl Into<KeyRef<'k>>) -> Result<(), LeafError> {
         let key = key.into();
         if key.is_empty() {
-            return Err(PageError::EmptyKey);
+            return Err(LeafError::EmptyKey);
         }
 
         if let Some(fences) = self.fences()
             && (fences.lower.key().is_some_and(|lower| key < lower)
                 || fences.upper.key().is_some_and(|upper| key >= upper))
         {
-            return Err(PageError::KeyOutOfRange);
+            return Err(LeafError::KeyOutOfRange);
         }
 
         Ok(())
@@ -620,7 +620,7 @@ impl Page {
         index: usize,
         key: KeyRef<'_>,
         state: RecordState<'_>,
-    ) -> Result<(), PageError> {
+    ) -> Result<(), LeafError> {
         let count = self.slot_count();
         let index = index + self.record_start();
         let omitted = self.prefix_len();
@@ -631,7 +631,7 @@ impl Page {
 
         let free = self.free_bytes();
         if needed > free {
-            return Err(PageError::PageFull);
+            return Err(LeafError::NodeFull);
         }
 
         let payload_start = HEADER_BYTES + count * SLOT_BYTES + free;
@@ -660,7 +660,7 @@ impl Page {
         Ok(())
     }
 
-    fn pack_payloads_into(&self, destination: &mut Page) {
+    fn pack_payloads_into(&self, destination: &mut LeafNode) {
         let mut end = self.capacity();
         let count = self.slot_count();
 
@@ -686,7 +686,7 @@ impl Page {
     }
 }
 
-impl<'p> IntoIterator for &'p Page {
+impl<'p> IntoIterator for &'p LeafNode {
     type Item = RecordRef<'p>;
     type IntoIter = Iter<'p>;
 
@@ -695,12 +695,12 @@ impl<'p> IntoIterator for &'p Page {
     }
 }
 
-/// Borrowed records of a [`Page`] in lexicographic key order, including absence.
+/// Borrowed records of a [`LeafNode`] in lexicographic key order, including absence.
 ///
-/// Created by [`Page::iter`], [`Page::range`], or by iterating over `&Page`.
+/// Created by [`LeafNode::iter`], [`LeafNode::range`], or by iterating over `&LeafNode`.
 #[derive(Clone, Debug)]
 pub struct Iter<'p> {
-    page: &'p Page,
+    page: &'p LeafNode,
     indices: Range<usize>,
 }
 
@@ -720,12 +720,12 @@ impl ExactSizeIterator for Iter<'_> {}
 
 impl FusedIterator for Iter<'_> {}
 
-/// Borrowed records of a [`Page`] alongside each slot's clock reference bit.
+/// Borrowed records of a [`LeafNode`] alongside each slot's clock reference bit.
 ///
-/// Created by [`Page::iter_marked`].
+/// Created by [`LeafNode::iter_marked`].
 #[derive(Clone, Debug)]
 pub struct IterMarked<'p> {
-    page: &'p Page,
+    page: &'p LeafNode,
     start: usize,
     indices: Range<usize>,
 }

@@ -3,8 +3,8 @@ load("//build:defs.bzl", "peppy_rust_library")
 peppy_rust_library(
     name = "bf-tree-inner-node",
     deps = [
+        "//lib/bf-tree-leaf-node:bf-tree-leaf-node",
         "//lib/bf-tree-node-id:bf-tree-node-id",
-        "//lib/bf-tree-page:bf-tree-page",
         "//third-party/rust:crc32c",
         "//third-party/rust:thiserror",
         "//third-party/rust:zerocopy",

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU8;
 
-use bf_tree_page::{Fence, Fences, Page, PageError, RecordState};
+use bf_tree_leaf_node::{Fence, Fences, LeafError, LeafNode, RecordState};
 
 use super::*;
 
@@ -14,7 +14,7 @@ fn fenced(capacity: usize, lower: &[u8], upper: &[u8]) -> Vec<u8> {
         lower: Fence::Key(lower),
         upper: Fence::Key(upper),
     };
-    Page::init_with_fences(&mut bytes, fences).unwrap();
+    LeafNode::init_with_fences(&mut bytes, fences).unwrap();
     bytes
 }
 
@@ -32,7 +32,7 @@ fn the_ladder_follows_the_derived_largest_class() {
         assert_eq!(classes.largest(), *ladder.last().unwrap());
         for &class in classes.as_slice() {
             assert!(classes.contains(class));
-            assert!(Page::check_capacity(class).is_ok(), "class {class}");
+            assert!(LeafNode::check_capacity(class).is_ok(), "class {class}");
         }
         assert!(!classes.contains(100));
     }
@@ -80,7 +80,7 @@ fn lookup_marking_answers_per_kind_and_marks_exactly_the_hit_slot() {
     ];
     for (key, answer, slot) in cases {
         let mut bytes = vec![0; 256];
-        let page = Page::init(&mut bytes).unwrap();
+        let page = LeafNode::init(&mut bytes).unwrap();
         page.upsert(b"a", RecordState::Insert(b"1")).unwrap();
         page.upsert(b"b", RecordState::Delete).unwrap();
         page.upsert(b"c", RecordState::Cache(b"3")).unwrap();
@@ -171,7 +171,7 @@ fn copy_if_keeps_matching_records_and_clears_ref_bits() {
 #[test]
 fn scan_merges_base_and_mini_and_hides_absent_keys() {
     let mut base = fenced(512, b"a", b"z");
-    let page = Page::from_bytes_mut(&mut base);
+    let page = LeafNode::from_bytes_mut(&mut base);
     for (key, value) in [
         (&b"b"[..], &b"base"[..]),
         (b"d", b"base"),
@@ -193,7 +193,7 @@ fn scan_merges_base_and_mini_and_hides_absent_keys() {
         mini_mut.apply(key, state).unwrap();
     }
 
-    let base_page = Page::validate_bytes(&mut base).unwrap();
+    let base_page = LeafNode::validate_bytes(&mut base).unwrap();
     let mini = MiniPage::from_atomic(AtomicU8::from_mut_slice(&mut mini_bytes));
     let all: Vec<_> = scan(base_page, Some(mini), None, None)
         .unwrap()
@@ -216,7 +216,7 @@ fn scan_merges_base_and_mini_and_hides_absent_keys() {
     assert_eq!(bounded, [b"c".to_vec(), b"f".to_vec()]);
     assert!(matches!(
         scan(base_page, Some(mini), Some(b"g"), Some(b"c")),
-        Err(PageError::InvalidRange)
+        Err(LeafError::InvalidRange)
     ));
 
     // Without a mini-page, the base alone.
@@ -226,7 +226,7 @@ fn scan_merges_base_and_mini_and_hides_absent_keys() {
 #[test]
 fn merges_apply_dirty_records_and_drop_clean_ones() {
     let mut base = fenced(512, b"a", b"z");
-    let page = Page::from_bytes_mut(&mut base);
+    let page = LeafNode::from_bytes_mut(&mut base);
     page.upsert(b"b", RecordState::Insert(b"base")).unwrap();
     page.upsert(b"d", RecordState::Insert(b"base")).unwrap();
 
@@ -237,10 +237,10 @@ fn merges_apply_dirty_records_and_drop_clean_ones() {
     mini_mut.apply(b"e", RecordState::Cache(b"clean")).unwrap();
 
     let mini = MiniPage::from_atomic(AtomicU8::from_mut_slice(&mut mini_bytes));
-    Page::from_bytes_mut(&mut base)
+    LeafNode::from_bytes_mut(&mut base)
         .merge_batch_in_place(mini.dirty())
         .unwrap();
-    let keys: Vec<_> = Page::validate_bytes(&mut base)
+    let keys: Vec<_> = LeafNode::validate_bytes(&mut base)
         .unwrap()
         .iter()
         .map(|r| r.key.to_vec())
@@ -275,7 +275,7 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
         let m = classes.largest();
         for interleave in [false, true] {
             let mut base = fenced(l, &vec![0x01; k], &vec![0x02; k]);
-            let page = Page::from_bytes_mut(&mut base);
+            let page = LeafNode::from_bytes_mut(&mut base);
             let value = vec![0xbb; v];
             let mut oracle = BTreeMap::new();
             let mut index = 0;
@@ -316,11 +316,11 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
             let mut right = vec![0; l];
             let mut all = Vec::new();
             assert_eq!(
-                Page::from_bytes_mut(&mut base).merge_batch_in_place(mini.dirty()),
-                Err(PageError::PageFull)
+                LeafNode::from_bytes_mut(&mut base).merge_batch_in_place(mini.dirty()),
+                Err(LeafError::NodeFull)
             );
             {
-                let split = Page::from_bytes_mut(&mut base)
+                let split = LeafNode::from_bytes_mut(&mut base)
                     .merge_batch_split(&mut right, mini.dirty())
                     .unwrap_or_else(|e| panic!("({l}, {k}, {v}): {e}"));
                 all.extend(
@@ -330,7 +330,7 @@ fn a_full_base_and_a_full_largest_mini_page_always_merge() {
                         .map(|r| (r.key.to_vec(), r.state.value().unwrap().to_vec())),
                 );
             }
-            let mut left: Vec<_> = Page::validate_bytes(&mut base)
+            let mut left: Vec<_> = LeafNode::validate_bytes(&mut base)
                 .unwrap()
                 .iter()
                 .map(|r| (r.key.to_vec(), r.state.value().unwrap().to_vec()))

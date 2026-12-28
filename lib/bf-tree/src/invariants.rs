@@ -2,8 +2,8 @@ use zerocopy::FromBytes;
 
 use super::Tree;
 use bf_tree_inner_node::InnerNode;
+use bf_tree_leaf_node::{Fence, Fences, KeyRef, LeafNode};
 use bf_tree_node_id::{ChildRef, InnerId, LeafId};
-use bf_tree_page::{Fence, Fences, KeyRef, Page};
 
 /// A structural invariant violation found by [`Tree::check_invariants`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -133,7 +133,7 @@ impl<'t> Checker<'t> {
             .leaves
             .page_copy(id)
             .map_err(|_| InvariantError::Dangling(ChildRef::Leaf(id)))?;
-        let page = Page::validate_bytes(&mut bytes)
+        let page = LeafNode::validate_bytes(&mut bytes)
             .map_err(|_| InvariantError::Dangling(ChildRef::Leaf(id)))?;
         if page.fences() != Some(interval) {
             return Err(InvariantError::FenceMismatch(id));
@@ -161,7 +161,7 @@ impl<'t> Checker<'t> {
         // every key inside the leaf's fences.
         if let Some(mut mini) = self.tree.leaves.mini_copy(id) {
             let classes = &self.tree.leaves.classes;
-            let valid = Page::validate_bytes(&mut mini).is_ok_and(|mini| {
+            let valid = LeafNode::validate_bytes(&mut mini).is_ok_and(|mini| {
                 mini.fences().is_none()
                     && classes.contains(mini.capacity())
                     && mini.iter().all(|record| in_range(record.key))

@@ -91,7 +91,7 @@ pub(super) struct Retry;
 /// Every frame of a tree. Frames are never freed, because inner nodes only
 /// split, so an `InnerId` never names a different node.
 #[derive(Debug)]
-pub(super) struct Frames {
+pub(super) struct InnerFrames {
     table: Table<Frame>,
     next: AtomicUsize,
     capacity: usize,
@@ -101,7 +101,7 @@ pub(super) struct Frames {
     dirty: Mutex<BTreeMap<InnerId, u64>>,
 }
 
-impl Frames {
+impl InnerFrames {
     pub(super) fn new(capacity: usize) -> Self {
         assert!(capacity <= IMAGE_BYTES, "inner capacity fits an image");
         Self {
@@ -126,7 +126,7 @@ impl Frames {
         id
     }
 
-    /// [`Frames::alloc`] for an image that `Tree::open` read from the store,
+    /// [`InnerFrames::alloc`] for an image that `Tree::open` read from the store,
     /// which is therefore not dirty.
     pub(super) fn alloc_persisted(&self, image: Arc<Image>) -> InnerId {
         let index = self.next.fetch_add(1, Ordering::Relaxed);
@@ -137,7 +137,7 @@ impl Frames {
     }
 
     /// The version and image of every dirty frame, without scanning the clean
-    /// ones. The entries stay until [`Frames::mark_persisted`], so a failed
+    /// ones. The entries stay until [`InnerFrames::mark_persisted`], so a failed
     /// checkpoint has nothing to restore. The caller must hold `gate.write()`,
     /// so no split is in flight and each image is the one at its version.
     ///
@@ -187,7 +187,7 @@ impl Frames {
 pub(super) struct FrameRef<'a> {
     id: InnerId,
     frame: &'a Frame,
-    frames: &'a Frames,
+    frames: &'a InnerFrames,
 }
 
 impl<'a> FrameRef<'a> {
@@ -296,7 +296,7 @@ impl Snapshot {
 pub(super) struct FrameWrite<'a> {
     id: InnerId,
     frame: &'a Frame,
-    frames: &'a Frames,
+    frames: &'a InnerFrames,
     /// The odd version this guard set.
     locked: u64,
     /// The image published when the guard was taken; stable while it holds

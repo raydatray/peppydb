@@ -2,7 +2,7 @@
 
 **Status:** Complete
 
-**Design references:** [Shared BF-Tree pages](../design/bf-tree-pages.md),
+**Design references:** [Shared BF-Tree pages](../design/bf-tree-leaf-nodes.md),
 [Mini-pages](../design/bf-tree-mini-page.md),
 [Build system](../design/build-system.md)
 
@@ -61,7 +61,7 @@ across `bf-tree-mini-page` and `bf-tree`, and consolidates `bf-tree-page` into
   - Consolidate `bf-tree-page/src/` from 11 files to 5 and `src/tests/` from
     12 files (4,109 LOC) to 5 focused files (~1,500 LOC), including a
     multi-threaded `get_marking` test verified under Miri.
-  - Rewrite `docs/design/bf-tree-pages.md` (and update
+  - Rewrite `docs/design/bf-tree-leaf-nodes.md` (and update
     `docs/design/bf-tree-mini-page.md`, `bf-tree-leaf-store.md`,
     `build-system.md`) in the concise diagram-first style with an
     `.excalidraw.svg` layout diagram.
@@ -395,12 +395,12 @@ Tests (12 files / 4,109 LOC -> 5 files / ~1,500 LOC):
 
 ### `[11/11][bf-tree-page-v2][docs] streamline page design docs and finalize plan`
 
-- **Purpose:** Rewrite `docs/design/bf-tree-pages.md` (and update
+- **Purpose:** Rewrite `docs/design/bf-tree-leaf-nodes.md` (and update
   `bf-tree-mini-page.md`, `bf-tree-leaf-store.md`, `build-system.md`) in the
   concise diagram-first style with an `.excalidraw.svg` layout diagram, and
   mark Plan 0039 Complete.
 - **Core changes:** Update design docs, add
-  `docs/design/assets/page-layout.excalidraw.svg`, finalize Plan 0039.
+  `docs/design/assets/leaf-node-layout.excalidraw.svg`, finalize Plan 0039.
 - **Verification:** Full repo verification suite (`AGENTS.md`) + Miri on
   `bf-tree-circular-buffer` and `bf-tree-page`.
 
@@ -473,5 +473,5 @@ None.
   `damage.rs` and `torn.rs` can re-CRC tampered raw buffers directly.
 - **Line-count reduction:** `lib/bf-tree-page` shrank from 23 files (6,059
   LOC) to 10 files (4,056 LOC: 5 source files, 5 test files), and
-  `docs/design/bf-tree-pages.md` shrank from 610 lines to ~145 lines with an
+  `docs/design/bf-tree-leaf-nodes.md` shrank from 610 lines to ~145 lines with an
   embedded-scene Excalidraw layout diagram.

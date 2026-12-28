@@ -3,15 +3,15 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{TreeConfig, TreeError};
 use bf_tree_circular_buffer::{Block, CircularBuffer, Kind, Victim};
+use bf_tree_leaf_node::{LeafError, LeafNode, RecordState};
 use bf_tree_mini_page::{Apply, MiniPage, MiniPageMut, SizeClasses};
 use bf_tree_node_id::LeafId;
 use bf_tree_node_table::slots_per_page;
-use bf_tree_page::{Page, PageError, RecordState};
 use bf_tree_store::{PageNumber, PageStore};
 use bf_tree_sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use bf_tree_sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Table};
 
-/// Raw value in the page table for "no stored page".
+/// Raw page number for "no stored page".
 const NO_PAGE: u64 = u64::MAX;
 
 /// The leaf mapping table: one reader-writer lock per stable [`LeafId`].
@@ -23,10 +23,10 @@ const NO_PAGE: u64 = u64::MAX;
 /// thread-local scratch buffer. A leaf's mini-page, if any, lives in the
 /// circular buffer and is reached through its entry.
 ///
-/// A leaf's base page lives at a page number that the page table records;
+/// A leaf's base page lives at a page number that `pages` records;
 /// the stored page names its leaf in its header (plan 0017).
 #[derive(Debug)]
-pub(super) struct LeafMap {
+pub(super) struct LeafFrames {
     store: Box<dyn PageStore>,
     entries: Table<RwLock<LeafEntry>>,
     /// Page number of each leaf's stored page, or `NO_PAGE`. Written under
@@ -99,7 +99,7 @@ pub(super) struct LeafEntry {
     version: u32,
 }
 
-/// Outcome of [`LeafMap::buffer`].
+/// Outcome of [`LeafFrames::buffer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WriteOutcome {
     Buffered,
@@ -117,7 +117,7 @@ pub(super) enum Residency<'e> {
     Mini(MiniPage<'e>),
     /// The circular buffer holds the complete leaf; it answers every key in
     /// the leaf's range.
-    Full(&'e Page),
+    Full(&'e LeafNode),
 }
 
 impl LeafEntry {
@@ -127,7 +127,7 @@ impl LeafEntry {
                 Residency::Mini(MiniPage::from_atomic(block.as_atomic_bytes()))
             }
             CachedBlock::Full { block, .. } => {
-                Residency::Full(Page::from_atomic(block.as_atomic_bytes()))
+                Residency::Full(LeafNode::from_atomic(block.as_atomic_bytes()))
             }
             CachedBlock::None => Residency::Base,
         }
@@ -230,9 +230,9 @@ impl LeafWrite<'_> {
 
     /// The full page, for a direct write. Does not bump the version: no hint
     /// depends on a full page's content.
-    pub(super) fn full_mut(&mut self) -> Option<&mut Page> {
+    pub(super) fn full_mut(&mut self) -> Option<&mut LeafNode> {
         match &mut self.entry.cached {
-            CachedBlock::Full { block, .. } => Some(Page::from_bytes_mut(block.as_mut())),
+            CachedBlock::Full { block, .. } => Some(LeafNode::from_bytes_mut(block.as_mut())),
             CachedBlock::Mini(_) | CachedBlock::None => None,
         }
     }
@@ -258,7 +258,7 @@ impl LeafWrite<'_> {
     }
 }
 
-impl LeafMap {
+impl LeafFrames {
     /// Map existing leaves without loading any of them: `pages[i]` is leaf
     /// `i`'s page number, or `None` for a hole.
     pub(super) fn new(
@@ -354,13 +354,13 @@ impl LeafMap {
         state: RecordState<'_>,
     ) -> Result<Option<WriteOutcome>, TreeError> {
         if key.is_empty() {
-            return Err(PageError::EmptyKey.into());
+            return Err(LeafError::EmptyKey.into());
         }
         let record = MiniPage::record_bytes(key, state);
         let first_class = self
             .classes
             .smallest_for(record)
-            .ok_or(PageError::RecordTooLarge)?;
+            .ok_or(LeafError::RecordTooLarge)?;
 
         let CachedBlock::Mini(block) = &mut leaf.entry.cached else {
             debug_assert!(matches!(leaf.entry.cached, CachedBlock::None));
@@ -386,17 +386,17 @@ impl LeafMap {
                 leaf.entry.bump();
                 return Ok(Some(to_outcome(applied)));
             }
-            Err(PageError::PageFull) if mini.compact() > 0 => {
+            Err(LeafError::NodeFull) if mini.compact() > 0 => {
                 if let Ok(applied) = mini.apply(key, state) {
                     leaf.entry.bump();
                     return Ok(Some(to_outcome(applied)));
                 }
             }
-            Err(PageError::PageFull | PageError::RecordTooLarge) => {}
+            Err(LeafError::NodeFull | LeafError::RecordTooLarge) => {}
             Err(error) => return Err(error.into()),
         }
 
-        // `Page::upsert_if` rejects `RecordTooLarge` before running its predicate,
+        // `LeafNode::upsert_if` rejects `RecordTooLarge` before running its predicate,
         // so check clean-over-dirty here to avoid growing just to return `SkippedDirty`.
         if !state.kind().is_dirty()
             && mini
@@ -615,7 +615,7 @@ impl LeafMap {
         &self,
         leaf: &impl Locked,
         buf: &'s mut [u8],
-    ) -> Result<&'s mut Page, TreeError> {
+    ) -> Result<&'s mut LeafNode, TreeError> {
         let id = leaf.id();
         let page_number = self.page_of(id).ok_or(TreeError::CorruptLeaf {
             id,
@@ -631,21 +631,21 @@ impl LeafMap {
         &self,
         id: LeafId,
         buf: &'s mut [u8],
-    ) -> Result<&'s mut Page, TreeError> {
-        if !bf_tree_page::verify_stored_checksum(buf) {
+    ) -> Result<&'s mut LeafNode, TreeError> {
+        if !bf_tree_leaf_node::verify_stored_checksum(buf) {
             return Err(TreeError::CorruptLeaf {
                 id,
                 reason: "checksum mismatch",
             });
         }
         let corrupt = |error| match error {
-            PageError::Corrupt(reason) => TreeError::CorruptLeaf { id, reason },
-            other => TreeError::Page(other),
+            LeafError::Corrupt(reason) => TreeError::CorruptLeaf { id, reason },
+            other => TreeError::Leaf(other),
         };
         if cfg!(debug_assertions) {
-            Page::validate_bytes(buf).map_err(corrupt)?;
+            LeafNode::validate_bytes(buf).map_err(corrupt)?;
         }
-        let page = Page::check_header(buf, buf.len()).map_err(corrupt)?;
+        let page = LeafNode::check_header(buf, buf.len()).map_err(corrupt)?;
         if page.leaf() != Some(id) {
             return Err(TreeError::CorruptLeaf {
                 id,
@@ -666,7 +666,7 @@ impl LeafMap {
 
     /// Write base pages to the store, each to a fresh page number: stamp
     /// each with one new write sequence and its leaf, seal its checksum,
-    /// write it, and point the page table at it. A page that a write
+    /// write it, and record its page number. A page that a write
     /// replaces is kept until a commit covers the replacing sequence, so a
     /// committed page is never overwritten. This is the only page write in
     /// the tree. Returns the write sequence.
@@ -684,7 +684,7 @@ impl LeafMap {
         self.write_through_locked(&gate, pages)
     }
 
-    /// [`LeafMap::write_through`] when the caller already holds `gate` shared
+    /// [`LeafFrames::write_through`] when the caller already holds `gate` shared
     /// (for example, `Tree::split_leaf`, which keeps the gate until the split
     /// separator is installed in `Inner`).
     pub(super) fn write_through_locked(
@@ -701,9 +701,9 @@ impl LeafMap {
                 "the caller holds the leaf's exclusive lock"
             );
             if bytes.len() < 32 {
-                return Err(TreeError::Page(PageError::Corrupt("buffer is not a page")));
+                return Err(TreeError::Leaf(LeafError::Corrupt("buffer is not a page")));
             }
-            let page = Page::from_bytes_mut(bytes);
+            let page = LeafNode::from_bytes_mut(bytes);
             page.seal(*id, seq)?;
             let page_number = self.store.alloc()?;
             allocated.push((*id, page_number, bytes as &[u8]));
@@ -836,7 +836,7 @@ impl LeafMap {
         self.write_watermark_with(|| ()).0
     }
 
-    /// [`LeafMap::write_watermark`], and `also` read under the same
+    /// [`LeafFrames::write_watermark`], and `also` read under the same
     /// exclusive gate.
     pub(super) fn write_watermark_with<R>(&self, also: impl FnOnce() -> R) -> (u64, R) {
         let _none_in_flight = self.gate.write();
@@ -879,17 +879,17 @@ impl LeafMap {
 }
 
 #[cfg(test)]
-impl LeafMap {
+impl LeafFrames {
     /// Apply `records` to leaf `id`'s mini-page, as they are, without growing
     /// it or merging. A leaf without a mini-page gets one, allocated from the
     /// circular buffer at the smallest class that holds the records. Test
     /// fixtures build buffered leaves, including clean records, this way.
-    /// `PageFull` if an existing mini-page cannot take the records; records
+    /// `NodeFull` if an existing mini-page cannot take the records; records
     /// applied before the failure stay.
     pub(super) fn install_mini(
         &self,
         id: LeafId,
-        records: &[(&[u8], bf_tree_page::RecordState<'_>)],
+        records: &[(&[u8], bf_tree_leaf_node::RecordState<'_>)],
     ) -> Result<(), TreeError> {
         let mut leaf = self.write(id)?;
         let mut block = match leaf.take_mini() {
@@ -902,7 +902,7 @@ impl LeafMap {
                 let class = self
                     .classes
                     .smallest_for(bytes)
-                    .ok_or(TreeError::Page(PageError::RecordTooLarge))?;
+                    .ok_or(TreeError::Leaf(LeafError::RecordTooLarge))?;
                 let mut block = self
                     .circular_buffer
                     .alloc(class, Kind::Mini, id)
@@ -944,7 +944,7 @@ impl LeafMap {
         })
     }
 
-    fn copy_page_bytes(page: &Page) -> Vec<u8> {
+    fn copy_page_bytes(page: &LeafNode) -> Vec<u8> {
         page.as_atomic()
             .iter()
             .map(|byte| byte.load(std::sync::atomic::Ordering::Relaxed))
@@ -958,9 +958,9 @@ impl LeafMap {
         self.write_through(&mut [(leaf.id(), bytes)]).map(drop)
     }
 
-    /// Each leaf's page number, or `None` for a hole: what `LeafMap::new`
+    /// Each leaf's page number, or `None` for a hole: what `LeafFrames::new`
     /// takes to map the same store afresh.
-    pub(super) fn page_table(&self) -> Vec<Option<PageNumber>> {
+    pub(super) fn page_numbers(&self) -> Vec<Option<PageNumber>> {
         (0..self.len())
             .map(|index| {
                 let id = LeafId::from_index(index);
@@ -981,7 +981,7 @@ impl LeafMap {
     }
 }
 
-impl Drop for LeafMap {
+impl Drop for LeafFrames {
     fn drop(&mut self) {
         self.release_blocks();
     }
@@ -1035,9 +1035,9 @@ struct Superseded {
     pins: usize,
 }
 
-/// While held, no superseded page is freed (see [`LeafMap::pin_frees`]).
+/// While held, no superseded page is freed (see [`LeafFrames::pin_frees`]).
 pub(super) struct FreePin<'m> {
-    leaves: &'m LeafMap,
+    leaves: &'m LeafFrames,
 }
 
 impl Drop for FreePin<'_> {

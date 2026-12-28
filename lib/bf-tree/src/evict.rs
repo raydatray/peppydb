@@ -7,7 +7,7 @@
 //! both a self-deadlock (the victim is the writer's own leaf) and an ABBA
 //! deadlock between evicting writers.
 
-use super::leaf_map::{Locked, Residency, with_scratch};
+use super::leaf_frames::{Locked, Residency, with_scratch};
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::{Claim, Victim};
 

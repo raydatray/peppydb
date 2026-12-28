@@ -1,8 +1,8 @@
 //! Lock-free routes, and their validation against later structural changes.
 
 use super::*;
-use crate::frames::Retry;
 use crate::inner::Anchor;
+use crate::inner_frames::Retry;
 
 fn small() -> Tree {
     Tree::in_memory(config(256, 128, 8, 16)).unwrap()
@@ -28,13 +28,13 @@ fn nearly_full() -> Tree {
 
 /// Whether leaf `leaf` holds `target` in its mini-page or its base page.
 fn holds(tree: &Tree, leaf: LeafId, target: &[u8]) -> (bool, bool) {
-    let has = |page: &Page| page.iter().any(|record| record.key.to_vec() == target);
+    let has = |page: &LeafNode| page.iter().any(|record| record.key.to_vec() == target);
     let mini = tree
         .leaves
         .mini_copy(leaf)
-        .is_some_and(|mut bytes| has(Page::validate_bytes(&mut bytes).unwrap()));
+        .is_some_and(|mut bytes| has(LeafNode::validate_bytes(&mut bytes).unwrap()));
     let mut bytes = tree.leaves.page_copy(leaf).unwrap();
-    (mini, has(Page::validate_bytes(&mut bytes).unwrap()))
+    (mini, has(LeafNode::validate_bytes(&mut bytes).unwrap()))
 }
 
 #[test]

@@ -1,14 +1,14 @@
-# Shared BF-Tree pages
+# BF-Tree leaf nodes
 
-`bf-tree-page` implements `Page`, the shared slotted-page byte format for
+`bf-tree-leaf-node` implements `LeafNode`, the shared slotted-page byte format for
 every leaf-level page in peppydb's [BF-Tree](architecture.md): on-disk base
 leaf pages, cached full pages, and in-memory mini-pages. There is no
-serialization layer — the bytes inside `Page` are the exact on-disk and
+serialization layer — the bytes inside `LeafNode` are the exact on-disk and
 in-slab representation.
 
 ## Memory layout
 
-![Page slotted layout, 32-byte Header, 8-byte Slot, and 8-byte Fence Slot](assets/page-layout.excalidraw.svg)
+![LeafNode slotted layout, 32-byte Header, 8-byte Slot, and 8-byte Fence Slot](assets/leaf-node-layout.excalidraw.svg)
 
 - **Capacities.** Multiples of 64 bytes, from 64 through 4096. All integers
   are little-endian and 1-byte aligned, so any buffer alignment works.
@@ -87,8 +87,8 @@ flowchart TD
     P -- "true" --> FIT{"val <= old value_len?"}
     FIT -- "yes" --> IP["overwrite in place\n(Delete/Phantom sets val_len=0)"]
     FIT -- "no" --> G["allocate new payload from free gap\n(old payload becomes hole)"]
-    I -- "PageFull" --> CP["compact() packs holes on 4 KiB stack"]
-    G -- "PageFull" --> CP
+    I -- "NodeFull" --> CP["compact() packs holes on 4 KiB stack"]
+    G -- "NodeFull" --> CP
     CP -- "still full on base merge" --> SP["merge_batch_split -> Left + Right"]
 ```
 
@@ -97,9 +97,9 @@ flowchart TD
 | `upsert` / `upsert_if` | `&[u8]` | Single binary search; overwrites in place when shrinking, allocates from gap when growing; errors leave bytes unchanged |
 | `remove` | `&[u8]` | Shifts slot directory left, returns 8 B to gap, leaves payload as reclaimable hole |
 | `compact` | `&mut self` | Early-returns `0` when no holes exist; packs reachable payloads on a 4 KiB stack buffer; preserves `ref_bit` |
-| `merge_batch_in_place` | sorted dirty batch | Applies `Insert`/`Delete` to a fenced base page, emitting `Insert` only (`O(n)` via internal `push_record`); returns `PageFull` unchanged on overflow |
+| `merge_batch_in_place` | sorted dirty batch | Applies `Insert`/`Delete` to a fenced base page, emitting `Insert` only (`O(n)` via internal `push_record`); returns `NodeFull` unchanged on overflow |
 | `merge_batch_split` | `right` + dirty batch | Picks split `(index, sep)` minimizing `(max used, \|left - right\|, index)` with recomputed prefixes; inherits `leaf`/`write_seq` and clears `crc = 0` |
-| `seal` | `(LeafId, write_seq)` | Stamps `leaf`, `write_seq`, and CRC32C in one call before `LeafMap::write_through` |
+| `seal` | `(LeafId, write_seq)` | Stamps `leaf`, `write_seq`, and CRC32C in one call before `LeafFrames::write_through` |
 
 Public write methods (`init_with_fences`, `upsert`, `upsert_if`, `remove`)
 accept plain `&[u8]`. Internal merge/split rebuilds (`init_fenced`,
@@ -108,20 +108,20 @@ heap allocations.
 
 ## Safety and verification
 
-`bf-tree-page` is one of two crates on `tools/check-unsafe` (alongside
+`bf-tree-leaf-node` is one of two crates on `tools/check-unsafe` (alongside
 `bf-tree-circular-buffer`; see [build system](build-system.md#strict-by-default)),
-with all `unsafe` confined to `lib/bf-tree-page/src/layout.rs`. Safety rests
+with all `unsafe` confined to `lib/bf-tree-leaf-node/src/layout.rs`. Safety rests
 on four invariants:
 
-1. **Transparent DST layout.** `#[repr(transparent)] pub struct Page([AtomicU8])`
+1. **Transparent DST layout.** `#[repr(transparent)] pub struct LeafNode([AtomicU8])`
    has identical fat-pointer layout and 1-byte alignment to `[AtomicU8]`.
-2. **Interior mutability only on slot byte 5.** Under `&Page`, concurrent
+2. **Interior mutability only on slot byte 5.** Under `&LeafNode`, concurrent
    readers only mutate bit 7 of slot byte 5 (`mark_ref`: relaxed load then
    `fetch_or(0x80)`).
 3. **Disjoint immutable regions.** `&Header` (`[0..32)`) and `payload_slice`
    (`[directory_end..capacity)`) never overlap the slot directory and are
-   never mutated while `&Page` is shared.
-4. **Exclusive plain-byte writes.** `&mut Page` converts safely to
+   never mutated while `&LeafNode` is shared.
+4. **Exclusive plain-byte writes.** `&mut LeafNode` converts safely to
    `&mut [u8]` via `AtomicU8::get_mut_slice` (zero atomics on writes).
 
 Untrusted bytes enter through three checked paths:
@@ -129,8 +129,8 @@ Untrusted bytes enter through three checked paths:
 | Entry point | Cost | Used by |
 | --- | --- | --- |
 | `verify_stored_checksum` / `raw_header_stamps` | O(N) / O(1) | `Tree::open` before parsing raw disk pages |
-| `Page::validate` / `Page::validate_bytes` | O(slots log slots) | `Tree::open`, debug `LeafMap::load`, invariant checkers |
-| `Page::check_header` | O(1) | Release `LeafMap::load` after open validated the store |
+| `LeafNode::validate` / `LeafNode::validate_bytes` | O(slots log slots) | `Tree::open`, debug `LeafFrames::load`, invariant checkers |
+| `LeafNode::check_header` | O(1) | Release `LeafFrames::load` after open validated the store |
 
 The crate is verified by a randomized differential model oracle (`tests/model.rs`),
 corruption fuzzing (`tests/validate.rs`), and Miri (`@build/mode/miri`)
