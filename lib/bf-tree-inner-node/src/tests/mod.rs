@@ -44,19 +44,21 @@ fn fixture(capacity: usize, first: ChildRef, entries: &[(&[u8], ChildRef)]) -> V
         bytes[end..end + tail.len()].copy_from_slice(tail);
         bytes[end + tail.len()..end + tail.len() + 8].copy_from_slice(&child.raw().to_le_bytes());
 
-        let slot = 16 + 8 * index;
+        let slot = HEADER_BYTES + 8 * index;
         bytes[slot..slot + 2].copy_from_slice(&(end as u16).to_le_bytes());
         bytes[slot + 2..slot + 4].copy_from_slice(&(key.len() as u16).to_le_bytes());
         let inline = key.len().min(4);
         bytes[slot + 4..slot + 4 + inline].copy_from_slice(&key[..inline]);
     }
 
-    let free = end - 16 - 8 * entries.len();
+    let free = end - HEADER_BYTES - 8 * entries.len();
     bytes[0..2].copy_from_slice(&(entries.len() as u16).to_le_bytes());
     bytes[2..4].copy_from_slice(&(capacity as u16).to_le_bytes());
     bytes[4..6].copy_from_slice(&(free as u16).to_le_bytes());
     bytes[6..8].copy_from_slice(&u16::from(!first.is_leaf()).to_le_bytes());
     bytes[8..16].copy_from_slice(&first.raw().to_le_bytes());
+    bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
     bytes
 }
 
@@ -94,15 +96,18 @@ fn initialize_all_capacities_on_unaligned_buffers() {
             assert!(node.is_empty());
             assert_eq!(node.child_count(), 1);
             assert_eq!(node.capacity(), capacity);
-            assert_eq!(node.free_bytes(), capacity - 16);
+            assert_eq!(node.free_bytes(), capacity - HEADER_BYTES);
+            assert_eq!(node.inner_id(), None);
 
             let bytes = node.as_bytes();
             assert_eq!(read_u16(bytes, 0), 0);
             assert_eq!(usize::from(read_u16(bytes, 2)), capacity);
-            assert_eq!(usize::from(read_u16(bytes, 4)), capacity - 16);
+            assert_eq!(usize::from(read_u16(bytes, 4)), capacity - HEADER_BYTES);
             assert_eq!(read_u16(bytes, 6), kind);
             assert_eq!(read_u64(bytes, 8), first.raw());
-            assert!(bytes[16..].iter().all(|&byte| byte == 0));
+            assert_eq!(bytes[16..20], u32::MAX.to_le_bytes());
+            assert_eq!(bytes[20..24], [0; 4]);
+            assert!(bytes[HEADER_BYTES..].iter().all(|&byte| byte == 0));
             assert!(InnerNode::validate(bytes).is_ok());
             assert_eq!(storage[0], 0xa5);
         }
@@ -114,13 +119,15 @@ fn golden_header_bytes() {
     let mut storage = [0xa5; 64];
     InnerNode::init(&mut storage, inner(0x1122_3344_5566_7788)).unwrap();
     assert_eq!(
-        storage[..16],
+        storage[..HEADER_BYTES],
         [
             0, 0, // count
             64, 0, // capacity
-            48, 0, // remaining_size
+            40, 0, // remaining_size
             1, 0, // children_kind: inner
             0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // first_child
+            0xff, 0xff, 0xff, 0xff, // inner_id: none
+            0, 0, 0, 0, // crc
         ]
     );
 }
@@ -168,13 +175,49 @@ fn errors_implement_std_error_with_messages() {
 fn counts_are_clamped_to_the_buffer() {
     let mut storage = [0xff; 64];
     let node = InnerNode::ref_from_bytes(&storage[..]).unwrap();
-    // 48 data bytes hold at most six slots.
-    assert_eq!(node.len(), 6);
-    assert_eq!(node.child_count(), 7);
+    // 40 data bytes hold at most five slots.
+    assert_eq!(node.len(), 5);
+    assert_eq!(node.child_count(), 6);
 
     storage[..2].copy_from_slice(&3u16.to_le_bytes());
     let node = InnerNode::ref_from_bytes(&storage[..]).unwrap();
     assert_eq!(node.len(), 3);
+}
+
+#[test]
+fn seal_stamps_inner_id_and_crc_and_detects_bit_flips() {
+    let mut storage = [0; 128];
+    let node = InnerNode::init(&mut storage, leaf(1)).unwrap();
+    node.try_insert(b"mid", leaf(2)).unwrap();
+    assert_eq!(node.inner_id(), None);
+
+    let id = InnerId::new(42).unwrap();
+    node.seal(id).unwrap();
+    assert_eq!(node.inner_id(), Some(id));
+    assert!(InnerNode::verify_checksum(node.as_bytes()));
+    assert!(InnerNode::validate(node.as_bytes()).is_ok());
+
+    // Any bit flip invalidates the checksum.
+    for byte_idx in [0, 10, 16, 20, 24, 120, 127] {
+        let mut flipped = storage;
+        flipped[byte_idx] ^= 0x01;
+        assert!(
+            !InnerNode::verify_checksum(&flipped),
+            "bit flip at {byte_idx} was not detected"
+        );
+    }
+
+    // Truncated buffer fails checksum cleanly.
+    assert!(!InnerNode::verify_checksum(&storage[..16]));
+
+    // IDs beyond u32::MAX - 1 are rejected without mutating bytes.
+    let before = storage;
+    let node = InnerNode::mut_from_bytes(&mut storage).unwrap();
+    assert_eq!(
+        node.seal(InnerId::new(u64::from(u32::MAX)).unwrap()),
+        Err(InnerError::InnerIdTooLarge)
+    );
+    assert_eq!(node.as_bytes(), &before);
 }
 
 // --- Validation ---
@@ -235,7 +278,7 @@ fn validate_rejects_corrupt_headers_and_slots() {
 
     // Empty node with wrong remaining_size.
     let mut bytes = fixture(64, leaf(0), &[]);
-    bytes[4..6].copy_from_slice(&40u16.to_le_bytes());
+    bytes[4..6].copy_from_slice(&32u16.to_le_bytes());
     assert_eq!(
         InnerNode::validate(&bytes).err(),
         Some(InnerError::CorruptNode)
@@ -260,7 +303,7 @@ fn validate_rejects_corrupt_headers_and_slots() {
 
     // Zero key length in slot 0.
     let mut bytes = valid.clone();
-    bytes[16 + 2..16 + 4].copy_from_slice(&0u16.to_le_bytes());
+    bytes[HEADER_BYTES + 2..HEADER_BYTES + 4].copy_from_slice(&0u16.to_le_bytes());
     assert_eq!(
         InnerNode::validate(&bytes).err(),
         Some(InnerError::CorruptNode)
@@ -268,7 +311,7 @@ fn validate_rejects_corrupt_headers_and_slots() {
 
     // Nonzero padding byte in inline_key of short key "ab" (slot 0).
     let mut bytes = valid.clone();
-    bytes[16 + 7] = 1;
+    bytes[HEADER_BYTES + 7] = 1;
     assert_eq!(
         InnerNode::validate(&bytes).err(),
         Some(InnerError::CorruptNode)
@@ -276,7 +319,7 @@ fn validate_rejects_corrupt_headers_and_slots() {
 
     // Out-of-bounds payload offset in slot 0.
     let mut bytes = valid.clone();
-    bytes[16..18].copy_from_slice(&126u16.to_le_bytes());
+    bytes[HEADER_BYTES..HEADER_BYTES + 2].copy_from_slice(&126u16.to_le_bytes());
     assert_eq!(
         InnerNode::validate(&bytes).err(),
         Some(InnerError::CorruptNode)
@@ -284,7 +327,7 @@ fn validate_rejects_corrupt_headers_and_slots() {
 
     // Reserved right_child ID in slot 0.
     let mut bytes = valid.clone();
-    let child_off = usize::from(read_u16(&bytes, 16));
+    let child_off = usize::from(read_u16(&bytes, HEADER_BYTES));
     bytes[child_off..child_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     assert_eq!(
         InnerNode::validate(&bytes).err(),
@@ -293,8 +336,8 @@ fn validate_rejects_corrupt_headers_and_slots() {
 
     // Overlapping payloads (slot 2 points at slot 0's payload).
     let mut bytes = valid.clone();
-    let slot0_off = read_u16(&bytes, 16);
-    bytes[16 + 16..16 + 18].copy_from_slice(&slot0_off.to_le_bytes());
+    let slot0_off = read_u16(&bytes, HEADER_BYTES);
+    bytes[HEADER_BYTES + 16..HEADER_BYTES + 18].copy_from_slice(&slot0_off.to_le_bytes());
     assert_eq!(
         InnerNode::validate(&bytes).err(),
         Some(InnerError::CorruptNode)
@@ -304,10 +347,10 @@ fn validate_rejects_corrupt_headers_and_slots() {
     let mut bytes = valid.clone();
     let mut slot0 = [0u8; 8];
     let mut slot1 = [0u8; 8];
-    slot0.copy_from_slice(&bytes[16..24]);
-    slot1.copy_from_slice(&bytes[24..32]);
-    bytes[16..24].copy_from_slice(&slot1);
-    bytes[24..32].copy_from_slice(&slot0);
+    slot0.copy_from_slice(&bytes[HEADER_BYTES..HEADER_BYTES + 8]);
+    slot1.copy_from_slice(&bytes[HEADER_BYTES + 8..HEADER_BYTES + 16]);
+    bytes[HEADER_BYTES..HEADER_BYTES + 8].copy_from_slice(&slot1);
+    bytes[HEADER_BYTES + 8..HEADER_BYTES + 16].copy_from_slice(&slot0);
     assert_eq!(
         InnerNode::validate(&bytes).err(),
         Some(InnerError::CorruptNode)
@@ -391,8 +434,8 @@ fn iteration_borrows_inline_and_tail_parts() {
     ];
     let bytes = fixture(128, leaf(9), &entries);
     let node = view(&bytes);
-    let directory = bytes[16..40].as_ptr_range();
-    let payloads = bytes[40..].as_ptr_range();
+    let directory = bytes[HEADER_BYTES..HEADER_BYTES + 24].as_ptr_range();
+    let payloads = bytes[HEADER_BYTES + 24..].as_ptr_range();
 
     let iter = node.iter();
     assert_eq!(iter.len(), 3);
@@ -463,13 +506,13 @@ fn read_everything(node: &InnerNode, queries: &[&[u8]]) {
 fn reads_are_total_over_random_bytes() {
     let queries: [&[u8]; 5] = [b"", b"a", b"abcd", b"abcde\xff", &[0xff; 64]];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let lengths: Vec<usize> = [16, 17, 23, 24, 63, 64, 100, 128, 4096].into();
+    let lengths: Vec<usize> = [24, 25, 31, 32, 63, 64, 100, 128, 4096].into();
     for &length in &lengths {
         for _ in 0..200 {
             let mut bytes: Vec<u8> = (0..length).map(|_| rng.next() as u8).collect();
             // Bias some slot fields toward the buffer end to stress clamping.
-            if length > 24 && rng.below(2) == 0 {
-                let slot = 16 + 8 * rng.below((length - 16) / 8);
+            if length > 32 && rng.below(2) == 0 {
+                let slot = HEADER_BYTES + 8 * rng.below((length - HEADER_BYTES) / 8);
                 let offset = (length - rng.below(16)) as u16;
                 bytes[slot..slot + 2].copy_from_slice(&offset.to_le_bytes());
             }
@@ -481,7 +524,7 @@ fn reads_are_total_over_random_bytes() {
 #[test]
 fn reads_are_total_over_adversarial_bytes() {
     let queries: [&[u8]; 3] = [b"", b"\xff\xff\xff\xff\xff", b"\0"];
-    for length in [16, 64, 4096] {
+    for length in [24, 64, 4096] {
         for fill in [0x00, 0x80, 0xff] {
             read_everything(view(&vec![fill; length]), &queries);
         }
@@ -490,7 +533,7 @@ fn reads_are_total_over_adversarial_bytes() {
         // maximal key length.
         let mut bytes = vec![0; length];
         bytes[0..2].copy_from_slice(&u16::MAX.to_le_bytes());
-        for slot in (16..length - 7).step_by(8) {
+        for slot in (HEADER_BYTES..length.saturating_sub(7)).step_by(8) {
             bytes[slot..slot + 2].copy_from_slice(&((length - 1) as u16).to_le_bytes());
             bytes[slot + 2..slot + 4].copy_from_slice(&u16::MAX.to_le_bytes());
         }
@@ -547,7 +590,7 @@ fn reverse_and_interleaved_insertion_orders_sort_separators() {
     keys.sort();
     assert_eq!(stored, keys);
     let used: usize = keys.iter().map(|key| entry_bytes(key)).sum();
-    assert_eq!(node.free_bytes(), 4096 - 16 - used);
+    assert_eq!(node.free_bytes(), 4096 - HEADER_BYTES - used);
 }
 
 #[test]
@@ -567,49 +610,49 @@ fn short_and_long_keys_use_documented_space() {
     for (key, raw) in keys.into_iter().zip(1..) {
         node.try_insert(key, leaf(raw)).unwrap();
         used += entry_bytes(key);
-        assert_eq!(node.free_bytes(), 512 - 16 - used);
+        assert_eq!(node.free_bytes(), 512 - HEADER_BYTES - used);
     }
     assert_eq!(node.len(), keys.len());
 }
 
 #[test]
 fn exact_fits_and_full_nodes() {
-    // A 64-byte node has 48 entry bytes: one 36-byte key fills it exactly.
+    // A 64-byte node has 40 entry bytes: one 28-byte key fills it exactly.
     let mut storage = [0; 64];
     let node = InnerNode::init(&mut storage, leaf(0)).unwrap();
     assert_eq!(
-        node.try_insert(&[b'k'; 37], leaf(1)),
+        node.try_insert(&[b'k'; 29], leaf(1)),
         Err(InnerError::SeparatorTooLarge)
     );
-    node.try_insert(&[b'k'; 36], leaf(1)).unwrap();
+    node.try_insert(&[b'k'; 28], leaf(1)).unwrap();
     assert_eq!(node.free_bytes(), 0);
     assert_eq!(node.try_insert(b"a", leaf(2)), Err(InnerError::NodeFull));
 
-    // Three 16-byte entries also fill it.
+    // Two 20-byte entries (8-byte keys) also fill 40 bytes exactly.
     let node = InnerNode::init(&mut storage, leaf(0)).unwrap();
-    for (key, raw) in [b"aaaa", b"bbbb", b"cccc"].into_iter().zip(1..) {
+    for (key, raw) in [b"aaaaaaaa", b"bbbbbbbb"].into_iter().zip(1..) {
         node.try_insert(key, leaf(raw)).unwrap();
     }
     assert_eq!(node.free_bytes(), 0);
-    assert_eq!(node.try_insert(b"d", leaf(4)), Err(InnerError::NodeFull));
+    assert_eq!(node.try_insert(b"c", leaf(3)), Err(InnerError::NodeFull));
 }
 
 #[test]
 fn write_errors_follow_precedence_and_preserve_bytes() {
     let mut storage = [0; 64];
     let node = InnerNode::init(&mut storage, leaf(0)).unwrap();
-    for (key, raw) in [b"aaaa", b"bbbb", b"cccc"].into_iter().zip(1..) {
+    for (key, raw) in [b"aaaaaaaa", b"bbbbbbbb"].into_iter().zip(1..) {
         node.try_insert(key, leaf(raw)).unwrap();
     }
     let snapshot = node.as_bytes().to_vec();
 
-    let too_large = [b'z'; 37];
+    let too_large = [b'z'; 29];
     let cases: [(&[u8], ChildRef, InnerError); 6] = [
         (b"", inner(1), InnerError::EmptyKey),
         (b"", leaf(1), InnerError::EmptyKey),
         (&too_large, inner(1), InnerError::ChildKindMismatch),
         (&too_large, leaf(1), InnerError::SeparatorTooLarge),
-        (b"bbbb", leaf(9), InnerError::DuplicateSeparator),
+        (b"bbbbbbbb", leaf(9), InnerError::DuplicateSeparator),
         (b"d", leaf(9), InnerError::NodeFull),
     ];
     for (key, child, error) in cases {
@@ -674,8 +717,8 @@ fn pending_entry_before_inside_or_after_existing_entries() {
 
         assert_eq!(node.first_child(), leaf(0));
         assert_eq!(separators(node), expected[..2]);
-        assert_eq!(node.free_bytes(), 128 - 16 - 32);
-        assert_eq!(right.free_bytes(), 128 - 16 - 32);
+        assert_eq!(node.free_bytes(), 128 - HEADER_BYTES - 32);
+        assert_eq!(right.free_bytes(), 128 - HEADER_BYTES - 32);
         assert_eq!(right.capacity(), 128);
         assert!(InnerNode::validate(node.as_bytes()).is_ok());
         assert!(InnerNode::validate(right.as_bytes()).is_ok());
@@ -702,7 +745,8 @@ fn promote_the_pending_key() {
 
 #[test]
 fn byte_skewed_keys_choose_the_smaller_maximum() {
-    let long = [b'a'; 52];
+    // Entry sizes [56, 16, 16, 16] fill a 128-byte node (24 + 104 = 128).
+    let long = [b'a'; 44];
     let mut storage = [0; 128];
     let mut right_storage = [0; 128];
     let node = build(&mut storage, &[(&long, 1), (b"b", 2), (b"c", 3), (b"d", 4)]);
@@ -713,10 +757,10 @@ fn byte_skewed_keys_choose_the_smaller_maximum() {
         .split_with_insert(&mut right_storage, b"e", leaf(5))
         .unwrap();
     let right = view(&right_storage);
-    // Promoting "b" leaves 80 and 64 used bytes; the midpoint "c" leaves 96/48.
+    // Promoting "b" leaves 80 and 72 used bytes; the midpoint "c" leaves 96/56.
     assert_eq!(separator, b"b");
     assert_eq!(node.free_bytes(), 128 - 80);
-    assert_eq!(right.free_bytes(), 128 - 64);
+    assert_eq!(right.free_bytes(), 128 - 72);
     assert_eq!(right.first_child(), leaf(2));
 }
 
@@ -726,7 +770,7 @@ fn candidate_scoring_excludes_endpoints_and_oversized_outputs() {
     assert_eq!(choose(&[], 128), None);
     assert_eq!(choose(&[16, 16], 128), None);
     assert_eq!(choose(&[16, 16, 16], 128), Some(1));
-    assert_eq!(choose(&[64, 16, 16, 16, 16], 128), Some(1));
+    assert_eq!(choose(&[56, 16, 16, 16, 16], 128), Some(1));
     // Ties on the maximum break toward the smaller difference, then the index.
     assert_eq!(choose(&[16, 16, 16, 16], 128), Some(1));
     assert_eq!(choose(&[16, 32, 16, 16, 32], 256), Some(2));
@@ -736,10 +780,10 @@ fn candidate_scoring_excludes_endpoints_and_oversized_outputs() {
 
 #[test]
 fn too_few_separators_cannot_split() {
-    // One 36-byte key fills a 64-byte node; two separators cannot split.
+    // One 28-byte key fills a 64-byte node; two separators cannot split.
     let mut storage = [0; 64];
     let mut right_storage = [0xa5; 64];
-    let node = build(&mut storage, &[(&[b'k'; 36], 1)]);
+    let node = build(&mut storage, &[(&[b'k'; 28], 1)]);
     let snapshot = node.as_bytes().to_vec();
     assert_eq!(
         node.split_with_insert(&mut right_storage, b"a", leaf(2))
@@ -763,7 +807,7 @@ fn split_errors_follow_precedence_and_preserve_both_buffers() {
     let node = build(&mut storage, &[(b"b", 1), (b"d", 2), (b"f", 3)]);
     let snapshot = node.as_bytes().to_vec();
 
-    let too_large = [b'z'; 101];
+    let too_large = [b'z'; 93];
     let cases: [(usize, &[u8], ChildRef, InnerError); 8] = [
         (96, b"", inner(1), InnerError::InvalidCapacity),
         (4160, b"c", leaf(1), InnerError::InvalidCapacity),
@@ -814,7 +858,7 @@ fn half_budget_admission_always_splits() {
         (seed % bound as u64) as usize
     };
     for capacity in [64, 128, 256, 512] {
-        let max_key = (capacity - 16) / 2 - 16 + 4;
+        let max_key = (capacity - HEADER_BYTES) / 2 - 16 + 4;
         for _ in 0..200 {
             let mut storage = vec![0; capacity];
             let mut right_storage = vec![0; capacity];
@@ -822,7 +866,7 @@ fn half_budget_admission_always_splits() {
             let mut entries = Vec::new();
             let pending = loop {
                 let key: Vec<u8> = (0..1 + next(max_key)).map(|_| next(4) as u8).collect();
-                assert!(entry_bytes(&key) <= (capacity - 16) / 2);
+                assert!(entry_bytes(&key) <= (capacity - HEADER_BYTES) / 2);
                 match node.try_insert(&key, leaf(entries.len() as u64 + 1)) {
                     Ok(()) => entries.push(key),
                     Err(InnerError::DuplicateSeparator) => {}

@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 bf-tree-node-id = { path = "../bf-tree-node-id" }
 bf-tree-page = { path = "../bf-tree-page" }
+crc32c.workspace = true
 thiserror.workspace = true
 zerocopy.workspace = true
 

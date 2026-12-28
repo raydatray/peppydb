@@ -136,7 +136,7 @@ fn ladder_rule_is_tight_on_both_sides() {
         (64, 1, 0, false),
     ];
     for (leaf, key, value, valid) in cases {
-        let result = config(leaf, 4096, key, value).validate();
+        let result = config(leaf, leaf, key, value).validate();
         assert_eq!(result.is_ok(), valid, "L={leaf} K={key} V={value}");
         let ladder = SizeClasses::derive(leaf, key, value);
         assert_eq!(ladder.is_ok(), valid, "L={leaf} K={key} V={value}");
@@ -160,7 +160,7 @@ fn admission_sweep_lists_changes_from_the_old_rule() {
         for key in keys {
             for value in values {
                 let old = old_leaf_rule(leaf, key, value);
-                let new = config(leaf, 4096, key, value).validate().is_ok();
+                let new = config(leaf, leaf, key, value).validate().is_ok();
                 match (old, new) {
                     (true, true) => both += 1,
                     (false, false) => neither += 1,
@@ -182,7 +182,7 @@ fn admission_sweep_lists_changes_from_the_old_rule() {
     // 192 - 45 - 16 - 24 = 107 gives M = 64 < 40 + 9 + 16.
     assert!(old_leaf_rule(192, 9, 16));
     assert!(matches!(
-        config(192, 4096, 9, 16).validate(),
+        config(192, 192, 9, 16).validate(),
         Err(TreeError::InvalidConfig(_))
     ));
     assert!(old_only > 0 && new_only > 0);
@@ -191,18 +191,22 @@ fn admission_sweep_lists_changes_from_the_old_rule() {
 
 #[test]
 fn inner_rule_is_tight_on_both_sides() {
-    // 16 + max(K - 4, 0) <= (I - 16) / 2.
+    // 16 + max(K - 4, 0) <= (I - 24) / 2, and inner_capacity <= leaf_capacity.
     let cases = [
-        (64, 12, true),
-        (64, 13, false),
-        (128, 44, true),
-        (128, 45, false),
+        (64, 8, true),
+        (64, 9, false),
+        (128, 40, true),
+        (128, 41, false),
         (4096, 574, true),
     ];
     for (inner, key, valid) in cases {
         let result = config(4096, inner, key, 0).validate();
         assert_eq!(result.is_ok(), valid, "I={inner} K={key}");
     }
+    assert!(matches!(
+        config(256, 512, 8, 16).validate(),
+        Err(TreeError::InvalidConfig(_))
+    ));
 }
 
 #[test]

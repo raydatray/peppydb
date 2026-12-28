@@ -176,6 +176,12 @@ impl TreeConfig {
             TreeError::InvalidConfig("inner capacity is not a valid inner-node capacity")
         })?;
 
+        if self.inner_capacity > self.leaf_capacity {
+            return Err(TreeError::InvalidConfig(
+                "inner capacity must not exceed leaf capacity",
+            ));
+        }
+
         if self.max_key_len == 0 {
             return Err(TreeError::InvalidConfig(
                 "maximum key length must be at least 1",
