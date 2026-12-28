@@ -6,5 +6,8 @@ peppy_rust_library(
         "//lib/bf-tree-store:bf-tree-store",
         "//lib/bf-tree-sync:bf-tree-sync",
     ],
-    visibility = ["//lib/bf-tree:"],
+    visibility = [
+        "//lib/bf-tree-node-table:",
+        "//lib/bf-tree:",
+    ],
 )
