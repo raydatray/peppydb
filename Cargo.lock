@@ -185,10 +185,10 @@ dependencies = [
  "arc-swap",
  "bf-tree-circular-buffer",
  "bf-tree-inner-node",
+ "bf-tree-leaf-node",
  "bf-tree-mini-page",
  "bf-tree-node-id",
  "bf-tree-node-table",
- "bf-tree-page",
  "bf-tree-store",
  "bf-tree-store-file",
  "bf-tree-store-mem",
@@ -213,8 +213,18 @@ dependencies = [
 name = "bf-tree-inner-node"
 version = "0.1.0"
 dependencies = [
+ "bf-tree-leaf-node",
  "bf-tree-node-id",
- "bf-tree-page",
+ "crc32c",
+ "thiserror",
+ "zerocopy",
+]
+
+[[package]]
+name = "bf-tree-leaf-node"
+version = "0.1.0"
+dependencies = [
+ "bf-tree-node-id",
  "crc32c",
  "thiserror",
  "zerocopy",
@@ -224,7 +234,7 @@ dependencies = [
 name = "bf-tree-mini-page"
 version = "0.1.0"
 dependencies = [
- "bf-tree-page",
+ "bf-tree-leaf-node",
  "thiserror",
 ]
 
@@ -244,20 +254,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "bf-tree-page"
-version = "0.1.0"
-dependencies = [
- "bf-tree-node-id",
- "crc32c",
- "thiserror",
- "zerocopy",
-]
-
-[[package]]
 name = "bf-tree-store"
 version = "0.1.0"
 dependencies = [
- "bf-tree-page",
+ "bf-tree-leaf-node",
  "crc32c",
  "thiserror",
  "zerocopy",

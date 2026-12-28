@@ -243,7 +243,7 @@ fn open_rejects_corrupt_tables_and_inner_nodes_and_verify_leaves_catches_leaf_da
         assert!(tree.inner_count() >= 1);
         let state = tree.committed();
         let inner_pages = tree.checkpointing.lock().inner_pages.clone();
-        let leaf_pages = tree.leaves.page_table();
+        let leaf_pages = tree.leaves.page_numbers();
         (tree.into_store(), state, inner_pages, leaf_pages)
     };
 

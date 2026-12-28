@@ -216,7 +216,7 @@ fn new_tree_is_one_unbounded_leaf() {
         panic!("root must be a leaf");
     };
     let mut bytes = tree.leaves.page_copy(root).unwrap();
-    let page = Page::validate_bytes(&mut bytes).unwrap();
+    let page = LeafNode::validate_bytes(&mut bytes).unwrap();
     assert_eq!(page.capacity(), 256);
     assert!(page.is_empty());
     assert_eq!(

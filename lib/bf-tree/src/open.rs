@@ -10,14 +10,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::frames::Image;
 use super::inner::Inner;
-use super::leaf_map::{LeafMap, with_scratch};
+use super::inner_frames::Image;
+use super::leaf_frames::{LeafFrames, with_scratch};
 use super::{PersistedTables, Tree, TreeConfig, TreeError};
 use bf_tree_inner_node::InnerNode;
+use bf_tree_leaf_node::{LeafError, LeafNode};
 use bf_tree_node_id::{ChildRef, InnerId, LeafId};
 use bf_tree_node_table::NodeTable;
-use bf_tree_page::{Page, PageError};
 use bf_tree_store::{AlignedBuf, PageNumber, PageStore, StoreError, Superblock};
 use bf_tree_sync::atomic::Ordering;
 
@@ -174,7 +174,7 @@ impl Tree {
             }
         }
 
-        let leaves = LeafMap::for_config(store, loaded_leaves.entries, &config)?;
+        let leaves = LeafFrames::for_config(store, loaded_leaves.entries, &config)?;
         leaves.start_write_seq(state.write_seq);
         let tables = PersistedTables {
             leaves: loaded_leaves.table,
@@ -201,10 +201,10 @@ impl Tree {
             with_scratch(|scratch| {
                 self.leaves.load_base(&leaf, &mut scratch.page[..n])?;
                 let corrupt = |error| match error {
-                    PageError::Corrupt(reason) => TreeError::CorruptLeaf { id, reason },
-                    other => TreeError::Page(other),
+                    LeafError::Corrupt(reason) => TreeError::CorruptLeaf { id, reason },
+                    other => TreeError::Leaf(other),
                 };
-                let page = Page::validate_bytes(&mut scratch.page[..n]).map_err(corrupt)?;
+                let page = LeafNode::validate_bytes(&mut scratch.page[..n]).map_err(corrupt)?;
                 if page.fences().is_none() {
                     return Err(TreeError::CorruptLeaf {
                         id,

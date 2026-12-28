@@ -3,7 +3,7 @@ load("//build:defs.bzl", "peppy_rust_library")
 peppy_rust_library(
     name = "bf-tree-mini-page",
     deps = [
-        "//lib/bf-tree-page:bf-tree-page",
+        "//lib/bf-tree-leaf-node:bf-tree-leaf-node",
         "//third-party/rust:thiserror",
     ],
     visibility = ["//lib/bf-tree:"],

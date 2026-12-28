@@ -17,8 +17,8 @@ fn single_leaf_tree_serves_lookups() {
     assert_eq!(tree.locate(b"a"), (leaf(0), vec![]));
     let root = tree.find_leaf(b"");
     let mut bytes = tree.leaves.page_copy(root).unwrap();
-    let page = Page::from_bytes_mut(&mut bytes);
-    page.upsert(b"a", bf_tree_page::RecordState::Insert(b"1"))
+    let page = LeafNode::from_bytes_mut(&mut bytes);
+    page.upsert(b"a", bf_tree_leaf_node::RecordState::Insert(b"1"))
         .unwrap();
     tree.leaves.overwrite(root, &mut bytes).unwrap();
     assert_eq!(tree.get(b"a"), Ok(Some(b"1".to_vec())));
@@ -108,7 +108,7 @@ fn checker_catches_a_mismatched_fence() {
     let mut tree = empty_tree();
     let id = tree.leaves.alloc_id().unwrap();
     let mut bytes = vec![0; tree.config.leaf_capacity];
-    Page::init(&mut bytes).unwrap();
+    LeafNode::init(&mut bytes).unwrap();
     tree.leaves.overwrite(id, &mut bytes).unwrap();
     tree.set_root(ChildRef::Leaf(id));
     assert_eq!(
@@ -209,8 +209,8 @@ fn checker_catches_empty_inner_nodes_and_stray_records() {
     // Page validation rejects the stray record, so the checker cannot load
     // the leaf and reports it before its own range check.
     assert_eq!(
-        Page::validate_bytes(&mut bytes).err(),
-        Some(PageError::Corrupt("record at or above the upper fence"))
+        LeafNode::validate_bytes(&mut bytes).err(),
+        Some(LeafError::Corrupt("record at or above the upper fence"))
     );
     assert_eq!(
         tree.check_invariants(),

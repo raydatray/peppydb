@@ -4,7 +4,7 @@
 
 **Design references:** [persistence](../design/bf-tree-persistence.md),
 [concurrency](../design/bf-tree-concurrency.md),
-[shared pages](../design/bf-tree-pages.md),
+[shared pages](../design/bf-tree-leaf-nodes.md),
 [circular buffer](../design/bf-tree-circular-buffer.md),
 [engine](../design/engine.md),
 [build system](../design/build-system.md).
@@ -403,7 +403,7 @@ Ten diffs.
 - **Purpose:** Record results and close the milestone.
 - **Core changes:** `bf-tree-persistence.md` (direct I/O, persistence
   numbers, the ext4 finding), `bf-tree-concurrency.md` (Linux thread scaling,
-  hot set, circular-buffer lock), `bf-tree-pages.md` (routed lookups,
+  hot set, circular-buffer lock), `bf-tree-leaf-nodes.md` (routed lookups,
   integer compares), `bf-tree-circular-buffer.md` (free-list
   result), `engine.md` (write latency, recovery rate, interval and I/O-mode
   answers); this plan's outcomes; roadmap milestone 9 complete.
@@ -484,7 +484,7 @@ come from a virtual disk and are indicative only.
 | Direct I/O correctness | In the container, the direct-I/O tests pass: `o_direct_is_in_effect` (a misaligned read fails with `EINVAL`), `direct_stores_need_4096_byte_pages`, `a_direct_store_behaves_like_a_cached_one` (reopen in both modes), `a_tree_over_a_direct_store_reopens_at_its_commit`, and `a_database_works_in_both_io_modes`. On macOS, `direct_io_is_refused_off_linux` passes and the `Direct` cases are refused with `DirectIo`. |
 | Batched open reads | `the_open_scan_selects_the_same_pages_with_any_run_length` (runs of 1, 7, and 64; a page count that is a multiple of neither) and `a_run_reads_the_same_bytes_as_single_pages` pass. |
 | Fast paths | Both landed with a measured gain (see Discoveries): routed lookups about 3 percent on hot-leaf `get_with`; integer comparisons cut the descent from 134.6–140.3 ns to 83.2–85.2 ns and hot-leaf `get_with` from 186.2–188.9 ns to 78.7–87.7 ns. Behaviour unchanged: page, inner-node, tree, and engine model tests pass; the exhaustive `cmp_short` test matches slice order. |
-| Measurements | Every benchmark in the table above ran in the container. Tables are in the design documents: [persistence](../design/bf-tree-persistence.md#measurements) (`bench_persistence`, `bench_eviction_io`), [concurrency](../design/bf-tree-concurrency.md#linux) (plan 0016's benchmarks, `bench_circular_buffer_lock`), [circular buffer](../design/bf-tree-circular-buffer.md#measurements) (`bench_circular_buffer_free`, `circular_buffer_cost`, and `bench_head_stall` under "Making room"), [shared pages](../design/bf-tree-pages.md#preview-first-search) (fast paths), and [engine](../design/engine.md#measurements) (`bench_engine_write`, `bench_wal_append`, `bench_wal_recovery`). |
+| Measurements | Every benchmark in the table above ran in the container. Tables are in the design documents: [persistence](../design/bf-tree-persistence.md#measurements) (`bench_persistence`, `bench_eviction_io`), [concurrency](../design/bf-tree-concurrency.md#linux) (plan 0016's benchmarks, `bench_circular_buffer_lock`), [circular buffer](../design/bf-tree-circular-buffer.md#measurements) (`bench_circular_buffer_free`, `circular_buffer_cost`, and `bench_head_stall` under "Making room"), [shared pages](../design/bf-tree-leaf-nodes.md#preview-first-search) (fast paths), and [engine](../design/engine.md#measurements) (`bench_engine_write`, `bench_wal_append`, `bench_wal_recovery`). |
 | Plan 0016 on Linux | Diff 2 and tip benchmarks, the 120 s soak (516 rounds, 12 threads, pass), and the container check; recorded in [plan 0016](0016-bf-tree-concurrency.md#verification-outcomes-2026-11-05). |
 | Pending | Reference runs on WSL2 and GCP Local SSD (environments 2 and 3) were not done. They are follow-up work and must confirm the `Direct` recommendation, the flush-interval answer, and the fsync-interference answer on a real device. |
 

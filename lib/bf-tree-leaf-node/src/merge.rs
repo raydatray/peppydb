@@ -9,9 +9,9 @@ use std::fmt::Debug;
 use std::iter::{FusedIterator, Peekable};
 
 use super::layout::{HEADER_BYTES, SLOT_BYTES};
-use super::{Fence, Fences, KeyRef, Page, PageError, RecordKind, RecordRef};
+use super::{Fence, Fences, KeyRef, LeafError, LeafNode, RecordKind, RecordRef};
 
-/// The result of [`Page::merge_batch_split`].
+/// The result of [`LeafNode::merge_batch_split`].
 #[derive(Debug)]
 pub struct LeafSplit<'r> {
     /// The full key of the right output's first record. It is the right
@@ -19,7 +19,7 @@ pub struct LeafSplit<'r> {
     /// that the parent routes on.
     pub separator: Vec<u8>,
     /// The right output, initialized in the caller's storage.
-    pub right: &'r mut Page,
+    pub right: &'r mut LeafNode,
 }
 
 /// Two sorted record sequences in key order. On an equal key the record from
@@ -118,20 +118,20 @@ struct SplitImages {
     separator: Vec<u8>,
 }
 
-impl Page {
+impl LeafNode {
     /// Rebuild this fenced page with `batch` applied. Returns
-    /// [`PageError::PageFull`], with the page unchanged, if the result does
+    /// [`LeafError::NodeFull`], with the page unchanged, if the result does
     /// not fit. An empty batch leaves the page unchanged.
     pub fn merge_batch_in_place<'b>(
         &mut self,
         batch: impl Iterator<Item = RecordRef<'b>> + Clone,
-    ) -> Result<(), PageError> {
+    ) -> Result<(), LeafError> {
         self.check_batch(batch.clone())?;
         if batch.clone().next().is_none() {
             return Ok(());
         }
         if self.merged_size(batch.clone()) > self.record_capacity() {
-            return Err(PageError::PageFull);
+            return Err(LeafError::NodeFull);
         }
 
         let capacity = self.capacity();
@@ -150,13 +150,13 @@ impl Page {
     /// record, each output keeps at least one record, and the split point
     /// balances used bytes. Both outputs inherit this page's `leaf` and
     /// `write_seq` metadata and clear `crc` to zero.
-    /// Errors, including [`PageError::CannotSplit`], leave both buffers
+    /// Errors, including [`LeafError::CannotSplit`], leave both buffers
     /// unchanged.
     pub fn merge_batch_split<'r, 'b>(
         &mut self,
         right: &'r mut [u8],
         batch: impl Iterator<Item = RecordRef<'b>> + Clone,
-    ) -> Result<LeafSplit<'r>, PageError> {
+    ) -> Result<LeafSplit<'r>, LeafError> {
         self.check_split_storage(right)?;
         self.check_batch(batch.clone())?;
 
@@ -188,9 +188,9 @@ impl Page {
     /// Check a batch in one pass without allocating: the page is fenced, and
     /// every record has a nonempty in-range key, fits an empty page, is dirty,
     /// and comes after the previous one.
-    fn check_batch<'b>(&self, batch: impl Iterator<Item = RecordRef<'b>>) -> Result<(), PageError> {
+    fn check_batch<'b>(&self, batch: impl Iterator<Item = RecordRef<'b>>) -> Result<(), LeafError> {
         if self.fences().is_none() {
-            return Err(PageError::InvalidFences);
+            return Err(LeafError::InvalidFences);
         }
 
         let mut previous: Option<KeyRef<'b>> = None;
@@ -198,11 +198,11 @@ impl Page {
             self.record_size(record.key, record.state)?;
 
             if !record.state.kind().is_dirty() {
-                return Err(PageError::InvalidBatch("batch holds a clean record"));
+                return Err(LeafError::InvalidBatch("batch holds a clean record"));
             }
 
             if previous.is_some_and(|previous| previous >= record.key) {
-                return Err(PageError::InvalidBatch(
+                return Err(LeafError::InvalidBatch(
                     "batch keys are not strictly increasing",
                 ));
             }
@@ -213,11 +213,11 @@ impl Page {
         Ok(())
     }
 
-    fn check_split_storage(&self, right_storage: &[u8]) -> Result<(), PageError> {
+    fn check_split_storage(&self, right_storage: &[u8]) -> Result<(), LeafError> {
         Self::check_capacity(right_storage.len())?;
 
         if right_storage.len() != self.capacity() {
-            return Err(PageError::CapacityMismatch);
+            return Err(LeafError::CapacityMismatch);
         }
 
         Ok(())
@@ -226,11 +226,11 @@ impl Page {
     fn split_images<'a>(
         &self,
         mut records: impl Iterator<Item = RecordRef<'a>> + Clone,
-    ) -> Result<SplitImages, PageError> {
+    ) -> Result<SplitImages, LeafError> {
         let capacity = self.capacity();
         let fences = self.fences().expect("caller checked the fences");
         let (index, sep) = choose_split(records.clone(), fences, self.prefix_len(), capacity)
-            .ok_or(PageError::CannotSplit)?;
+            .ok_or(LeafError::CannotSplit)?;
 
         let mut images = SplitImages {
             left: [0; 4096],
@@ -265,7 +265,7 @@ impl Page {
         self.as_bytes_mut()
             .copy_from_slice(&images.left[..capacity]);
         right_storage.copy_from_slice(&images.right[..capacity]);
-        let right = Page::from_bytes_mut(right_storage);
+        let right = LeafNode::from_bytes_mut(right_storage);
 
         LeafSplit {
             separator: images.separator,
@@ -279,7 +279,7 @@ impl Page {
         fences: Fences<KeyRef<'_>>,
         records: impl Iterator<Item = RecordRef<'a>>,
     ) {
-        let page = Page::init_fenced(image, fences).expect("selection budgeted the fences");
+        let page = LeafNode::init_fenced(image, fences).expect("selection budgeted the fences");
 
         for record in records {
             page.push_record(record);

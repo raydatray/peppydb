@@ -2,7 +2,7 @@
 //! single writes whose sequence a log assigns.
 
 use super::{Tree, TreeError};
-use bf_tree_page::RecordState;
+use bf_tree_leaf_node::RecordState;
 use bf_tree_sync::atomic::Ordering;
 
 /// What a checkpoint is about to commit, given to its pre-commit hook.

@@ -19,8 +19,8 @@ struct Page_(Vec<u8>);
 impl Page_ {
     fn write_seq(&self) -> u64 {
         let mut bytes = self.0.clone();
-        Page::validate_bytes(&mut bytes).unwrap();
-        bf_tree_page::raw_header_stamps(&bytes).unwrap().0
+        LeafNode::validate_bytes(&mut bytes).unwrap();
+        bf_tree_leaf_node::raw_header_stamps(&bytes).unwrap().0
     }
 }
 
@@ -94,11 +94,14 @@ fn after_flush_and_reopen_each_leaf_has_one_page_and_sequences_continue() {
     }
     tree.checkpoint().unwrap();
     let max = tree.leaves.write_seq();
-    let live = tree.leaves.page_table().into_iter().flatten().count();
+    let live = tree.leaves.page_numbers().into_iter().flatten().count();
     drop(tree);
 
     let tree = Tree::open(Box::new(FileStore::open(&path).unwrap())).unwrap();
-    assert_eq!(tree.leaves.page_table().into_iter().flatten().count(), live);
+    assert_eq!(
+        tree.leaves.page_numbers().into_iter().flatten().count(),
+        live
+    );
     assert_eq!(
         tree.leaves.write_seq(),
         max,

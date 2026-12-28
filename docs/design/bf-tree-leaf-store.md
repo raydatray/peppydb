@@ -1,7 +1,7 @@
 # BF-Tree leaf storage
 
 Leaves of the [tree](bf-tree-structure.md) live in a `PageStore` behind a
-leaf mapping table, the `LeafMap`. This document records the store boundary,
+leaf mapping table, the `LeafFrames`. This document records the store boundary,
 the file layout, how the tree locks, loads, writes, and reopens leaves, and
 what the design does and does not guarantee about durability. It is the
 paper's §3.3 base-leaf and mapping-table layer, with one reader-writer lock
@@ -19,7 +19,7 @@ the protocol that uses these locks.
 flowchart LR
     Tree --> Inner["Inner: root word + versioned frames (persisted on split)"]
     Tree --> Tables["PersistedTables: shadow-paged LeafTable &amp; InnerTable"]
-    Tree --> Map["LeafMap"]
+    Tree --> Map["LeafFrames"]
     Map --> E["Table&lt;RwLock&lt;LeafEntry&gt;&gt;: freed, cached, version"]
     Map --> PT["pages: Table&lt;AtomicU64&gt;, leaf to page number"]
     Map --> SH["write_seq, gate, superseded: shadow paging"]
@@ -59,7 +59,7 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
     fn alloc(&self) -> Result<PageNumber, StoreError>;
     fn free(&self, page_number: PageNumber) -> Result<(), StoreError>;
 
-    // Page I/O
+    // LeafNode I/O
     fn read(&self, page_number: PageNumber, buf: &mut [u8]) -> Result<(), StoreError>;
     fn read_run(&self, first: PageNumber, buf: &mut [u8]) -> Result<(), StoreError> { /* ... */ }
     fn write(&self, page_number: PageNumber, buf: &[u8]) -> Result<(), StoreError>;
@@ -81,13 +81,13 @@ its own sub-crate: `bf-tree-store-mem` (`MemStore`), `bf-tree-store-file`
 `page_size` with explicit 4 KiB buffer alignment and no hidden thread-local
 bounce buffer, `set_len` file extension, and stack `AlignedBlock` superblock
 copies), and `bf-tree-store-sim` (`SimStore`, deterministic power-loss and
-64-byte torn-write simulator). `LeafMap`'s thread-local `Scratch` is
+64-byte torn-write simulator). `LeafFrames`'s thread-local `Scratch` is
 4 KiB-aligned so `load_base`, `write_back`, `discard`, and `write_through`
 (`write_batch`) perform zero steady-state heap allocations.
 
 - A store is a sequence of fixed-size pages addressed by `PageNumber`, a
   position that is distinct from `LeafId`. The tree maps leaves to page
-  numbers in its [page table](#the-page-table), and each stored page names
+  numbers in its [`pages` table](#page-numbers), and each stored page names
   its leaf in its header
   ([persistence](bf-tree-persistence.md#page-numbers-and-leaf-ids)). Reads
   and writes transfer exactly one page; a buffer of any other length is a
@@ -106,7 +106,7 @@ copies), and `bf-tree-store-sim` (`SimStore`, deterministic power-loss and
   calls `alloc` only in `write_through`, once for every page it writes.
   It calls `free` in `write_through` (a fresh page whose write failed), in
   the checkpoint's free step (pages that a commit no longer references), in
-  `LeafMap::discard` (the zeroed page of a failed split's right half), and
+  `LeafFrames::discard` (the zeroed page of a failed split's right half), and
   in `Tree::open` (every unreachable page)
   ([persistence](bf-tree-persistence.md#the-pagestore-contract)).
 - Writes are durable only after `sync` returns.
@@ -177,14 +177,14 @@ later tuning. A shared contract test runs the same scenarios against both,
 including threaded allocation, threaded writes to distinct pages, freed
 pages that keep their bytes, and commit order.
 
-## `LeafMap`
+## `LeafFrames`
 
 The mapping table gives each `LeafId` a lock and resolves it to the page
 number of the leaf's base page in the store and to its mini-page, if any,
 in the circular buffer.
 
 ```rust
-pub(super) struct LeafMap {
+pub(super) struct LeafFrames {
     store: Box<dyn PageStore>,
     entries: Table<RwLock<LeafEntry>>,
     /// Page number of each leaf's stored page, or `NO_PAGE` (`u64::MAX`).
@@ -218,11 +218,11 @@ pub(super) struct LeafRead<'m>  { id: LeafId, entry: RwLockReadGuard<'m, LeafEnt
 pub(super) struct LeafWrite<'m> { id: LeafId, entry: RwLockWriteGuard<'m, LeafEntry> }
 ```
 
-`LeafMap::for_config` builds the map, its circular buffer, and its size
+`LeafFrames::for_config` builds the map, its circular buffer, and its size
 classes from a validated `TreeConfig`. The
 [mini-page design](bf-tree-mini-page.md#in-the-tree) records the entry's
 `Residency` view, `take_mini` and `put_mini`, and the two sites that
-allocate mini-page blocks: `LeafMap::buffer` and `Tree::relocate`.
+allocate mini-page blocks: `LeafFrames::buffer` and `Tree::relocate`.
 
 ### Locked entries
 
@@ -273,7 +273,7 @@ under S through atomics.)
 This is upstream's `PageTable` row of `RwLock<PageLocation>`: `block` plays
 the role of the `Mini` variant's circular-buffer pointer.
 
-### The page table
+### Page numbers
 
 `pages[id]` holds the page number of leaf `id`'s stored page, or `NO_PAGE`
 for a leaf that has none yet and for a hole. `page_of(id)` returns it as
@@ -310,7 +310,7 @@ page size, so one thread can use trees with different page sizes.
 ### `load_base`: the one read path
 
 ```rust
-fn load_base<'s>(&self, leaf: &impl Locked, buf: &'s mut [u8]) -> Result<&'s mut Page, TreeError>;
+fn load_base<'s>(&self, leaf: &impl Locked, buf: &'s mut [u8]) -> Result<&'s mut LeafNode, TreeError>;
 ```
 
 `load_base` is the only function that reads a base page. It takes a guard
@@ -321,10 +321,10 @@ order:
 
 1. The page checksum, on the raw bytes. A mismatch is
    `CorruptLeaf { id, reason: "checksum mismatch" }`.
-2. The header, with the O(1) `Page::check_header`: the capacity equals the
+2. The header, with the O(1) `LeafNode::check_header`: the capacity equals the
    page size, only known flags are set, the fences are present, and the
    slot directory and free gap fit. Debug builds also run the full
-   `Page::validate` on every load, so that tests exercise it. Release
+   `LeafNode::validate` on every load, so that tests exercise it. Release
    builds do not: `open` validates every page fully, every page written
    afterwards was produced by this process, and a full validation costs far
    more than the read. A failure is `CorruptLeaf { id, reason }`.
@@ -405,7 +405,7 @@ neither merges, syncs, nor commits.
 leaf page. The [persistence design](bf-tree-persistence.md#open-load-the-committed-image)
 records the steps and their checks. For the leaves this means:
 
-- The `LeafMap` gets one entry per `LeafTable` slot, with its page number and
+- The `LeafFrames` gets one entry per `LeafTable` slot, with its page number and
   an empty circular buffer. An empty slot is a hole.
 - `load_base` checks a leaf page on every read, so damage surfaces when the
   leaf is first used. `Tree::verify_leaves` checks all of them on demand.

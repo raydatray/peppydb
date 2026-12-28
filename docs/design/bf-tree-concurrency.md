@@ -51,11 +51,11 @@ Terms used below:
 flowchart LR
     Tree --> Inner["Inner: root word, frames, root_grow"]
     Inner --> Root["root: AtomicU64, packed ChildRef"]
-    Inner --> F["Frames: a Table of Frame, never freed"]
+    Inner --> F["InnerFrames: a Table of Frame, never freed"]
     F --> Fr["Frame: version AtomicU64 + ArcSwapOption of Image"]
     Inner --> RG["root_grow: Mutex"]
     Tree --> CK["checkpointing: Mutex, applied and last_seq: AtomicU64, sequencing: AtomicU8"]
-    Tree --> Map["LeafMap"]
+    Tree --> Map["LeafFrames"]
     Map --> E["Table&lt;RwLock&lt;LeafEntry&gt;&gt;: freed, block, refs, version, dirty"]
     Map --> GT["gate: RwLock, write_seq: AtomicU64"]
     Map --> SS["superseded: Mutex of page numbers, dirty chunks, and snapshot pins"]
@@ -70,7 +70,7 @@ flowchart LR
 pub struct Tree {
     config: TreeConfig,
     inner: Inner,
-    leaves: LeafMap,
+    leaves: LeafFrames,
     /// Promotion rolls: a seed, a tree identity, and a stream counter.
     policy: Policy,
     /// A sync or commit failed (plan 0018).
@@ -88,7 +88,7 @@ pub struct Tree {
 struct Inner {
     /// A packed `ChildRef`; bit 63 marks a leaf root.
     root: AtomicU64,
-    frames: Frames,
+    frames: InnerFrames,
     /// Held while the root word is replaced. Readers never take it.
     root_grow: Mutex<()>,
 }
@@ -100,22 +100,22 @@ struct Inner {
 | --- | --- | --- | --- |
 | Leaf lock | `RwLock<LeafEntry>`, one per `LeafId` | the entry (`freed`, `block`, `refs`, `version`, `dirty`), the mini-page or full-page bytes in its block, and the leaf's base page in the store | reads and scans (S), writes, merges, splits, and relocation (X), the checkpoint pass and eviction (X, by ID), `maintain`, the deferred retry, and `evict_if_clean` (X, by ID, `try_write` only) |
 | Checkpointing mutex | `Mutex<PersistedTables>` in `Tree` | one checkpoint at a time: the next checkpoint id, the in-memory side of both node tables, the pre-commit hook, and the free step | `Tree::checkpoint_with` (which `checkpoint` calls), for the whole call; `create` commits before the tree is shared, without it |
-| Write-through gate | `RwLock<()>` in `LeafMap` | the checkpoint's cut: no write-through or split install is in flight while it is held exclusively | `LeafMap::write_through` (S, for the whole call); `Tree::split_leaf` (S, across the leaf writes and `Inner::install`); `LeafMap::write_watermark_with` in the checkpoint (X, while it copies the cut) |
-| `superseded` mutex | `Mutex<Superseded>` in `LeafMap`: `pages`, `dirty_chunks`, and `pins` | the replaced pages and their replacing sequences, the dirty `LeafTable` chunks and their latest sequences, and the count of snapshot pins | `write_through` (record), the cut (`dirty_chunks`), `clear_dirty_chunks_through`, `record_superseded`, `take_superseded_through` (drain, or nothing while `pins > 0`), `pin_frees` (increment), and `FreePin::drop` (decrement); the pages are freed after it is released |
-| Dirty-frame mutex | `Mutex<BTreeMap<InnerId, u64>>` in `Frames` | the version of each inner node changed since its last commit | `Frames::alloc` and `FrameWrite::drop` (record), the cut (`dirty_snapshots`), `mark_persisted` (compare and remove) |
+| Write-through gate | `RwLock<()>` in `LeafFrames` | the checkpoint's cut: no write-through or split install is in flight while it is held exclusively | `LeafFrames::write_through` (S, for the whole call); `Tree::split_leaf` (S, across the leaf writes and `Inner::install`); `LeafFrames::write_watermark_with` in the checkpoint (X, while it copies the cut) |
+| `superseded` mutex | `Mutex<Superseded>` in `LeafFrames`: `pages`, `dirty_chunks`, and `pins` | the replaced pages and their replacing sequences, the dirty `LeafTable` chunks and their latest sequences, and the count of snapshot pins | `write_through` (record), the cut (`dirty_chunks`), `clear_dirty_chunks_through`, `record_superseded`, `take_superseded_through` (drain, or nothing while `pins > 0`), `pin_frees` (increment), and `FreePin::drop` (decrement); the pages are freed after it is released |
+| Dirty-frame mutex | `Mutex<BTreeMap<InnerId, u64>>` in `InnerFrames` | the version of each inner node changed since its last commit | `InnerFrames::alloc` and `FrameWrite::drop` (record), the cut (`dirty_snapshots`), `mark_persisted` (compare and remove) |
 | Sequencing latch | `AtomicU8` in `Tree` (not a lock) | the sequence source: unset, internal, or external | `Tree::claim`, one compare-and-swap at the start of every write, before any leaf lock; `open` starts it unset |
 | Frame version lock | `AtomicU64` in each `Frame` | the frame's image: only the holder publishes a new one | `Inner::install`, through `Inner::confirm` and `FrameRef::write`; readers only load the version |
 | `root_grow` | `Mutex<()>` in `Inner` | replacement of the root word | `Inner::install`, only when the split node is the root |
 | Root word | `AtomicU64` (not a lock) | the root `ChildRef` | stored by root growth under `root_grow`, and by `open` and test fixtures before the tree is shared |
 | Circular-buffer mutex | `Mutex<State>` inside `CircularBuffer` | block metadata: head, tail, free lists, claims | `alloc`, `free`, `used`, `has_room`, `claim_victim`, `retire`, `unclaim` |
 | Store locks | backend mutexes | free lists, page bytes (`MemStore`), freed flags, the committed state, commit serialization (`FileStore`) | `PageStore` methods only |
-| Table growth | `Mutex<()>` inside `Table<T>` | chunk initialization and `len` | `Table::grow_to` only, including `Frames::alloc` |
+| Table growth | `Mutex<()>` inside `Table<T>` | chunk initialization and `len` | `Table::grow_to` only, including `InnerFrames::alloc` |
 
 The leaf lock is the paper's per-leaf reader-writer lock (§3.3). Every base
 write and every mini-page change happens under X, so a leaf that a thread
 reads under S or X is consistent. A reader under S marks reference bits
-through `AtomicU64`s beside the mini-page; the page bytes do not change. Only `LeafMap::load_base` reads a base page and only
-`LeafMap::write_through` writes one; `load_base` takes a guard as proof
+through `AtomicU64`s beside the mini-page; the page bytes do not change. Only `LeafFrames::load_base` reads a base page and only
+`LeafFrames::write_through` writes one; `load_base` takes a guard as proof
 that the caller holds the lock.
 
 Inner nodes have no reader lock. A reader loads a frame's version and its
@@ -134,7 +134,7 @@ tree than last time, so reads write no shared cache line for their rolls
 
 ## Frames
 
-`lib/bf-tree/src/frames.rs` holds the inner nodes. Each inner node lives
+`lib/bf-tree/src/inner_frames.rs` holds the inner nodes. Each inner node lives
 in one `Frame`, addressed by its `InnerId`:
 
 ```rust
@@ -150,7 +150,7 @@ struct Frame {
     image: ArcSwapOption<Image>,
 }
 
-struct Frames { table: Table<Frame>, next: AtomicUsize, capacity: usize }
+struct InnerFrames { table: Table<Frame>, next: AtomicUsize, capacity: usize }
 ```
 
 - **Images are immutable.** A writer edits a private draft and publishes it
@@ -178,15 +178,15 @@ struct Frames { table: Table<Frame>, next: AtomicUsize, capacity: usize }
   names it. Earlier reads at `v` stay valid, and a parent that `install`
   rejects after locking costs no 4 KiB copy and no reader retries. Each
   publication still moves the even version strictly forward.
-- **Allocation.** `Frames::alloc(image)` reserves an index with a relaxed
+- **Allocation.** `InnerFrames::alloc(image)` reserves an index with a relaxed
   `fetch_add`, calls `Table::grow_to(index + 1)`, and stores the image in
   the new frame before it returns the `InnerId`. A fresh frame is complete
   at version 0 and is never locked: no other thread can reach it until a
   published parent image or the root word names it. `Inner::alloc_with`
   builds the image in place through a closure for root growth. `Tree::open`
-  uses `Frames::alloc_persisted`, which does not mark the frame dirty.
-- **Dirty frames.** `Frames.dirty` maps each `InnerId` changed since its last
-  commit to the version it was changed to. `Frames::alloc` and the drop of a
+  uses `InnerFrames::alloc_persisted`, which does not mark the frame dirty.
+- **Dirty frames.** `InnerFrames.dirty` maps each `InnerId` changed since its last
+  commit to the version it was changed to. `InnerFrames::alloc` and the drop of a
   `FrameWrite` with a draft record it, the latter while the version is still
   odd, so entries for one frame arrive in version order. A checkpoint reads
   the map instead of scanning the frames
@@ -197,7 +197,7 @@ struct Frames { table: Table<Frame>, next: AtomicUsize, capacity: usize }
   revisit this.
 - **Quiescent snapshots.** `FrameRef::snapshot` returns the current
   `Arc<Image>` without validation. `Tree::height`, `Tree::inner_count`, and
-  `check_invariants` use snapshots and `Frames::len`; their results are
+  `check_invariants` use snapshots and `InnerFrames::len`; their results are
   exact only at quiescence.
 
 ### Memory ordering
@@ -282,12 +282,12 @@ flowchart LR
   across the copy write and its sync. The tree commits only from the
   checkpoint, under the checkpointing mutex alone, and from `create` before
   the tree is shared. The tree reaches the free list under leaf locks
-  (`write_through` allocates every fresh page, and `LeafMap::discard` frees
+  (`write_through` allocates every fresh page, and `LeafFrames::discard` frees
   a discarded split half's page, never while `install` holds frame locks)
   and from the checkpoint's free step, which holds only the checkpointing
-  mutex. `LeafMap::alloc` takes no store lock: it advances an atomic
+  mutex. `LeafFrames::alloc` takes no store lock: it advances an atomic
   leaf-ID counter and grows the leaf tables (table growth) under the left
-  leaf's X lock. `Frames::alloc` takes table growth under frame locks or
+  leaf's X lock. `InnerFrames::alloc` takes table growth under frame locks or
   `root_grow`. No holder of a rank 6 or 7 lock takes a leaf lock, a frame
   lock, `root_grow`, or the gate.
 - The dirty-frame mutex is innermost. A splitter takes it under the frame lock
@@ -308,7 +308,7 @@ flowchart LR
   contract forbids calls into the tree and waits for durability, so the
   log waits for no tree lock.
 - The circular-buffer mutex is innermost too. Allocation and free take it
-  only under a leaf's X lock: `LeafMap::buffer` allocates and grows
+  only under a leaf's X lock: `LeafFrames::buffer` allocates and grows
   mini-pages, `Tree::relocate` allocates a copy and frees the old block,
   `Tree::promote` and `keep_merged` allocate full pages,
   `merge_leaf`, `release_full`, and `evict_if_clean` free a block, and
@@ -458,7 +458,7 @@ releases the right leaf, and then the left leaf.
    `lock_parent` takes `root_grow` and checks the root again.
 2. **Insert or split.** `try_insert` into the draft. On `NodeFull`,
    `split_with_insert` writes the right half into a new owned image, which
-   `Frames::alloc` allocates complete. The locked frame stays locked, and
+   `InnerFrames::alloc` allocates complete. The locked frame stays locked, and
    propagation continues one level up with the promoted separator. At the
    top, either a frame accepts the separator, or a new root is allocated
    complete with `first = left`.
@@ -471,7 +471,7 @@ sequenceDiagram
     autonumber
     participant W as Writer holding L and fresh N
     participant P as Frame P, parent of L
-    participant T as Frames table
+    participant T as InnerFrames table
     participant G as Frame G, parent of P
     W->>W: find_parent sep L, lock-free descent
     W->>P: write, CAS even to odd
@@ -517,7 +517,7 @@ rebuild or a root shrink, replaces the root without holding it.
 
 ## Correctness argument
 
-The claims below refer to `lib/bf-tree/src/frames.rs` and
+The claims below refer to `lib/bf-tree/src/inner_frames.rs` and
 `lib/bf-tree/src/inner.rs`.
 
 1. **An even version names one image.** A writer stores a new image only
@@ -616,14 +616,14 @@ has no cycle. The cases:
 5. **Eviction** runs only when the evicting thread holds no leaf lock: a
    writer returns `Attempt::NeedRoom` and drops every guard before it
    calls `make_room`. `Tree::evict` then locks exactly one leaf, the
-   victim's owner, by ID with the blocking `LeafMap::write`. The victim can
+   victim's owner, by ID with the blocking `LeafFrames::write`. The victim can
    be the writer's own leaf or another evicting writer's leaf; because the
    writer holds nothing, neither case can deadlock. Under the owner's X
    lock, `merge_leaf` may split exactly as in a write or a checkpoint. The
    split's right guard drops before the owner's guard. `evict` releases
    both before it retires or unclaims the claim.
 6. **`maintain`** applies a read's hint after the read drops its S lock.
-   It holds no leaf lock and calls `LeafMap::try_write`, which never
+   It holds no leaf lock and calls `LeafFrames::try_write`, which never
    waits. If the lock is busy, the hint is skipped. A promotion under that
    X lock may merge and split exactly as a write does. A deferred hint
    releases the X lock first, so the deferred path holds no leaf lock
@@ -661,7 +661,7 @@ optional caching hint (`Hint::Cache` or `Hint::Promote`). The reader
 releases the S lock, then calls `Tree::maintain`:
 
 1. If there is nothing to do, return.
-2. `LeafMap::try_write(leaf)`, once. If the lock is busy or the leaf is not
+2. `LeafFrames::try_write(leaf)`, once. If the lock is busy or the leaf is not
    live, drop everything.
 3. If the version differs from the noted one, drop everything. The block
    or base page that the hint relied on may have changed.
@@ -673,7 +673,7 @@ releases the S lock, then calls `Tree::maintain`:
 `finish_deferred` makes room without merging:
 
 - It claims victims with `claim_victim`. A full-page victim goes through
-  `Tree::evict`, which locks the owner with the blocking `LeafMap::write`.
+  `Tree::evict`, which locks the owner with the blocking `LeafFrames::write`.
   This is safe for the same reason as a writer's eviction: the thread holds
   no leaf lock. The owner may write back a dirty page under that lock.
 - A mini-page victim goes through `Tree::evict_if_clean`, which locks the
@@ -700,9 +700,9 @@ the [caching design](bf-tree-caching.md#deferral).
 A split that wrote its pages but has not yet published its separator still
 holds X on the left leaf, so no thread observes the intermediate state.
 
-`get_with` looks a key up in the base page or a full page with `Page::get`,
+`get_with` looks a key up in the base page or a full page with `LeafNode::get`,
 which binary-searches directly without decoding fences (see
-[shared pages](bf-tree-pages.md#preview-first-search)). Scans apply the
+[shared pages](bf-tree-leaf-nodes.md#preview-first-search)). Scans apply the
 cursor as the lower bound in every leaf instead. A blind write loads no base
 page, so a misrouted record is caught when its leaf merges: the merge's batch
 check rejects a key outside the base page's fences. `check_invariants` also
@@ -799,9 +799,9 @@ impl<T: Default> Table<T> {
 - `grow_to` initializes every chunk below the new length with default
   entries and then publishes `len` with `Release`. A reader that sees an
   index below `len` therefore sees its initialized chunk.
-- Growth is `grow_to(id + 1)`, not a push. `LeafMap::alloc` takes leaf IDs
+- Growth is `grow_to(id + 1)`, not a push. `LeafFrames::alloc` takes leaf IDs
   from an atomic counter: two concurrent splits can receive IDs 6 and 7 and
-  reach the tables in the opposite order. `Frames::alloc` has the same
+  reach the tables in the opposite order. `InnerFrames::alloc` has the same
   pattern with its own counter. `grow_to` is correct in every
   order. A new leaf entry is initialized through its own lock after
   growth; a new frame receives its image before its ID is returned.
@@ -854,7 +854,7 @@ their own bytes back.
 
 ## Verification
 
-- `lib/bf-tree/src/tests/frames.rs` checks the frame primitive: a read
+- `lib/bf-tree/src/tests/inner_frames.rs` checks the frame primitive: a read
   validates until a publication; a held frame gives `Retry`; an unchanged
   release restores the version; snapshots are immutable; 4 writers doing
   2000 locked increments each lose no update (count 8000, version 16000);

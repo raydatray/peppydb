@@ -54,12 +54,12 @@ proto/<api>/<version>/       one API each: <api>.proto, rust/ (crate <api>-proto
 
 Rust code is split into small crates. Each component has one entry crate,
 named after the component (`bf-tree`), and internal crates named
-`<component>-<part>` (`bf-tree-page`).
+`<component>-<part>` (`bf-tree-leaf-node`).
 
 ```mermaid
 flowchart BT
     nid[bf-tree-node-id]
-    page[bf-tree-page]
+    page[bf-tree-leaf-node]
     inner[bf-tree-inner-node] --> nid & page
     store[bf-tree-store] --> nid & page
     nt[bf-tree-node-table] --> store
@@ -68,12 +68,12 @@ flowchart BT
 
 - **Why small crates.** A crate is Buck2's unit of compilation, caching, and
   test selection. A change to `bf-tree` rebuilds and retests one crate. A
-  change to `bf-tree-page` touches only the crates above it. Low-level
+  change to `bf-tree-leaf-node` touches only the crates above it. Low-level
   crates should therefore stay small and stable.
 - **Invariant: only entry crates cross component boundaries.** `visibility`
   lists name exactly the targets allowed to depend on each crate, and the
   build fails otherwise. Another component may depend on `bf-tree`, never on
-  `bf-tree-page`. This lets the internal crates change freely.
+  `bf-tree-leaf-node`. This lets the internal crates change freely.
 - **Consequence: `pub` is not the boundary.** Items used across internal
   crates must be `pub`. Buck2 visibility, not Rust privacy, keeps them away
   from other components.
@@ -269,7 +269,7 @@ disagree.
   - `lib/bf-tree-circular-buffer`: single-allocation slab handing out disjoint
     payload ranges, 8-byte in-slab headers, and intrusive dead-payload free
     lists (`slab.rs`, `block.rs`, `state.rs`).
-  - `lib/bf-tree-page`: `#[repr(transparent)] struct Page([AtomicU8])` for
+  - `lib/bf-tree-leaf-node`: `#[repr(transparent)] struct LeafNode([AtomicU8])` for
     sound concurrent reader updates to slot bit 15 (`ref_bit`) while borrowing
     disjoint immutable header and payload slices (`layout.rs` only).
 

@@ -2,7 +2,7 @@
 //! pages. Each test flushes its puts first, so that the base page holds them
 //! and the leaf has no mini-page when the fixture installs one.
 
-use bf_tree_page::RecordState;
+use bf_tree_leaf_node::RecordState;
 
 use super::*;
 
@@ -164,7 +164,7 @@ fn a_fixture_applies_into_the_mini_page_a_put_created() {
 
 #[test]
 fn buffer_single_jump_growth_and_atomicity() {
-    use super::super::leaf_map::{Locked, Residency, WriteOutcome};
+    use super::super::leaf_frames::{Locked, Residency, WriteOutcome};
 
     // Classes: 64, 128, 256, 320 (L = 512, K = 16, V = 32 -> M = 320, payload <= 288).
     let config = TreeConfig {

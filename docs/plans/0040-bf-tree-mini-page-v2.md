@@ -3,7 +3,7 @@
 **Status:** Complete
 
 **Design references:** [Mini-pages](../design/bf-tree-mini-page.md),
-[Shared BF-Tree pages](../design/bf-tree-pages.md),
+[Shared BF-Tree pages](../design/bf-tree-leaf-nodes.md),
 [Circular buffer](../design/bf-tree-circular-buffer.md)
 
 ## Goal and scope

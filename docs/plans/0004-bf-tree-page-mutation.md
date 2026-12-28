@@ -2,7 +2,7 @@
 
 **Status:** Completed
 
-**Design references:** [Shared BF-Tree pages](../design/bf-tree-pages.md),
+**Design references:** [Shared BF-Tree pages](../design/bf-tree-leaf-nodes.md),
 [project direction](../design/architecture.md).
 
 **Parent roadmap:** [BF-Tree implementation](0002-bf-tree-roadmap.md), milestone 2.
@@ -839,7 +839,7 @@ the original plan commit. Prefix compression remains the agreed next page stack.
 - **Layout fixtures:** `0x8000` is an active fence flag. Arbitrary-flag fixtures
   use inactive bits. Raw-byte decoding stays independent of production helpers.
 - **Next work:** Draft plan 0005 for prefix compression within milestone 2. The
-  current design is recorded in `docs/design/bf-tree-pages.md`; `prefix_len`
+  current design is recorded in `docs/design/bf-tree-leaf-nodes.md`; `prefix_len`
   remains inactive.
 
 ## Sources and entry points

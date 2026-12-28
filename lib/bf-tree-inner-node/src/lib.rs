@@ -33,8 +33,8 @@ use std::ops::Range;
 use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use bf_tree_leaf_node::KeyRef;
 use bf_tree_node_id::{ChildRef, InnerId};
-use bf_tree_page::KeyRef;
 
 mod layout;
 

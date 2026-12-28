@@ -2,13 +2,13 @@
 //!
 //! A logical leaf is a fenced durable base page plus at most one unfenced
 //! mini-page whose capacity comes from [`SizeClasses`]. Clock reference bits
-//! live in slot bit 15 of the underlying [`Page`].
+//! live in slot bit 15 of the underlying [`LeafNode`].
 //!
 //! ```
 //! use std::sync::atomic::AtomicU8;
 //!
 //! use bf_tree_mini_page::{Apply, Lookup, MiniPage, MiniPageMut, SizeClasses};
-//! use bf_tree_page::RecordState;
+//! use bf_tree_leaf_node::RecordState;
 //!
 //! let classes = SizeClasses::derive(512, 16, 32).unwrap();
 //! let mut buf = vec![0u8; classes.smallest()];
@@ -23,7 +23,9 @@ use std::iter::{Flatten, FusedIterator};
 use std::option;
 use std::sync::atomic::AtomicU8;
 
-use bf_tree_page::{Iter, KeyRef, Merge, Page, PageError, RecordRef, RecordState, UpsertOutcome};
+use bf_tree_leaf_node::{
+    Iter, KeyRef, LeafError, LeafNode, Merge, RecordRef, RecordState, UpsertOutcome,
+};
 
 /// Unfenced page header size; a class of `c` bytes holds `c - HEADER_BYTES` of
 /// slot and payload data.
@@ -56,7 +58,7 @@ impl SizeClasses {
         max_key_len: usize,
         max_value_len: usize,
     ) -> Result<Self, SizeClassesError> {
-        Page::check_capacity(leaf_capacity)
+        LeafNode::check_capacity(leaf_capacity)
             .map_err(|_| SizeClassesError("leaf capacity is not a valid page capacity"))?;
 
         let budget = max_key_len
@@ -127,7 +129,7 @@ impl SizeClasses {
 
 /// Shared read view of an unfenced mini-page.
 #[derive(Clone, Copy, Debug)]
-pub struct MiniPage<'a>(&'a Page);
+pub struct MiniPage<'a>(&'a LeafNode);
 
 /// Result of looking up a key in a [`MiniPage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +145,7 @@ pub enum Lookup<'a> {
 impl<'a> MiniPage<'a> {
     /// View atomic bytes in place as an unfenced mini-page.
     pub fn from_atomic(bytes: &'a [AtomicU8]) -> Self {
-        Self(Page::from_atomic(bytes))
+        Self(LeafNode::from_atomic(bytes))
     }
 
     /// Bytes a single record occupies in an unfenced mini-page (slot + key +
@@ -152,8 +154,8 @@ impl<'a> MiniPage<'a> {
         SLOT_BYTES + key.len() + state.value().map_or(0, <[u8]>::len)
     }
 
-    /// Underlying unfenced [`Page`].
-    pub fn page(self) -> &'a Page {
+    /// Underlying unfenced [`LeafNode`].
+    pub fn page(self) -> &'a LeafNode {
         self.0
     }
 
@@ -172,8 +174,8 @@ impl<'a> MiniPage<'a> {
     }
 
     /// Dirty records (`Insert` and `Delete`) in key order, suitable as the
-    /// batch passed to [`Page::merge_batch_in_place`] or
-    /// [`Page::merge_batch_split`].
+    /// batch passed to [`LeafNode::merge_batch_in_place`] or
+    /// [`LeafNode::merge_batch_split`].
     pub fn dirty(self) -> impl Iterator<Item = RecordRef<'a>> + Clone {
         self.0
             .iter()
@@ -215,7 +217,7 @@ impl<'a> MiniPage<'a> {
 
 /// Exclusive mutable view of an unfenced mini-page.
 #[derive(Debug)]
-pub struct MiniPageMut<'a>(&'a mut Page);
+pub struct MiniPageMut<'a>(&'a mut LeafNode);
 
 /// Outcome of [`MiniPageMut::apply`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,12 +233,12 @@ impl<'a> MiniPageMut<'a> {
     /// Initialize an empty unfenced mini-page over `bytes`. Panics unless
     /// `bytes.len()` is a valid page capacity, as every size class is.
     pub fn init(bytes: &'a mut [u8]) -> Self {
-        Self(Page::init(bytes).expect("size classes are legal capacities"))
+        Self(LeafNode::init(bytes).expect("size classes are legal capacities"))
     }
 
     /// View mutable bytes in place as an unfenced mini-page.
     pub fn from_bytes(bytes: &'a mut [u8]) -> Self {
-        Self(Page::from_bytes_mut(bytes))
+        Self(LeafNode::from_bytes_mut(bytes))
     }
 
     /// Shared read view of this mini-page.
@@ -244,14 +246,14 @@ impl<'a> MiniPageMut<'a> {
         MiniPage(self.0)
     }
 
-    /// Underlying unfenced [`Page`].
-    pub fn page(&self) -> &Page {
+    /// Underlying unfenced [`LeafNode`].
+    pub fn page(&self) -> &LeafNode {
         self.0
     }
 
     /// Insert or replace one record, keeping dirty records when a clean record
     /// arrives for the same key.
-    pub fn apply(&mut self, key: &[u8], state: RecordState<'_>) -> Result<Apply, PageError> {
+    pub fn apply(&mut self, key: &[u8], state: RecordState<'_>) -> Result<Apply, LeafError> {
         let incoming_dirty = state.kind().is_dirty();
 
         match self.0.upsert_if(key, state, |existing| {
@@ -273,13 +275,13 @@ impl<'a> MiniPageMut<'a> {
 /// with `mini`.
 ///
 /// The mini-page wins equal keys, and `Delete` or `Phantom` records hide their
-/// keys. Bound semantics follow [`Page::range`].
+/// keys. Bound semantics follow [`LeafNode::range`].
 pub fn scan<'a>(
-    base: &'a Page,
+    base: &'a LeafNode,
     mini: Option<MiniPage<'a>>,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
-) -> Result<Scan<'a>, PageError> {
+) -> Result<Scan<'a>, LeafError> {
     let base = base.range(start, end)?;
     let mini = mini.map(|mini| mini.0.range(start, end)).transpose()?;
 

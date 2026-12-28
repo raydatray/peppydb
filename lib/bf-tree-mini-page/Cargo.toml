@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-bf-tree-page = { path = "../bf-tree-page" }
+bf-tree-leaf-node = { path = "../bf-tree-leaf-node" }
 thiserror.workspace = true
 
 [lints]

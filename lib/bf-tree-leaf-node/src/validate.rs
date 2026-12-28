@@ -7,9 +7,9 @@ use super::layout::{
     COUNT_MASK, CRC_RANGE, HAS_FENCES, HEADER_BYTES, HIGH_INFINITY, Header, LOW_INFINITY, NO_LEAF,
     SLOT_BYTES, Slot,
 };
-use super::{Fence, Page, PageError, RecordKind};
+use super::{Fence, LeafError, LeafNode, RecordKind};
 
-impl Page {
+impl LeafNode {
     /// Check atomic bytes of unknown provenance and view them as a page.
     ///
     /// This is the single entry point for stored or in-slab bytes. It never
@@ -31,8 +31,8 @@ impl Page {
     /// The returned page keeps the ordinary trusted-bytes contract, so every
     /// other method may rely on these checks. It costs one pass over the slot
     /// directory plus a sort of the payload ranges.
-    pub fn validate(bytes: &[AtomicU8]) -> Result<&Self, PageError> {
-        let corrupt = PageError::Corrupt;
+    pub fn validate(bytes: &[AtomicU8]) -> Result<&Self, LeafError> {
+        let corrupt = LeafError::Corrupt;
         let capacity = bytes.len();
         Self::check_capacity(capacity).map_err(|_| corrupt("illegal capacity"))?;
 
@@ -121,9 +121,9 @@ impl Page {
         Ok(page)
     }
 
-    /// Convenience wrapper over [`Page::validate`] for a caller-owned mutable
+    /// Convenience wrapper over [`LeafNode::validate`] for a caller-owned mutable
     /// byte buffer.
-    pub fn validate_bytes(bytes: &mut [u8]) -> Result<&Self, PageError> {
+    pub fn validate_bytes(bytes: &mut [u8]) -> Result<&Self, LeafError> {
         Self::validate(AtomicU8::from_mut_slice(bytes))
     }
 
@@ -132,10 +132,10 @@ impl Page {
     /// are set, fences are present, and the slot directory and free gap fit.
     ///
     /// This is the cheap check for pages read back after
-    /// [`Page::validate`] accepted the store at open. It never panics, but it
+    /// [`LeafNode::validate`] accepted the store at open. It never panics, but it
     /// does not prove the full trusted-bytes contract.
-    pub fn check_header(bytes: &mut [u8], capacity: usize) -> Result<&mut Self, PageError> {
-        let corrupt = PageError::Corrupt;
+    pub fn check_header(bytes: &mut [u8], capacity: usize) -> Result<&mut Self, LeafError> {
+        let corrupt = LeafError::Corrupt;
         if bytes.len() != capacity {
             return Err(corrupt("buffer length differs from the page size"));
         }
@@ -156,10 +156,10 @@ impl Page {
         Ok(page)
     }
 
-    /// Header invariants shared by [`Page::validate`] and [`Page::check_header`].
+    /// Header invariants shared by [`LeafNode::validate`] and [`LeafNode::check_header`].
     /// Returns the masked header flag bits.
-    fn check_header_common(&self, capacity: usize) -> Result<u16, PageError> {
-        let corrupt = PageError::Corrupt;
+    fn check_header_common(&self, capacity: usize) -> Result<u16, LeafError> {
+        let corrupt = LeafError::Corrupt;
         if self.capacity() != capacity {
             return Err(corrupt("capacity field differs from the buffer length"));
         }
@@ -178,8 +178,8 @@ impl Page {
 
     /// With fences, the first two slots must be the fence pair; each fence is
     /// either its infinity sentinel with no key, or a finite key with no value.
-    fn check_fence_slots(&self) -> Result<(), PageError> {
-        let corrupt = PageError::Corrupt;
+    fn check_fence_slots(&self) -> Result<(), LeafError> {
+        let corrupt = LeafError::Corrupt;
         if self.record_start() == 0 {
             if self.prefix_len() != 0 {
                 return Err(corrupt("prefix on an unfenced page"));
@@ -221,8 +221,8 @@ impl Page {
     /// Finite fences must be ordered; a page with an unbounded fence has no
     /// prefix. The high fence decodes as the low fence's prefix plus its own
     /// suffix, so both fences share the prefix by construction.
-    fn check_prefix_and_fence_order(&self) -> Result<(), PageError> {
-        let corrupt = PageError::Corrupt;
+    fn check_prefix_and_fence_order(&self) -> Result<(), LeafError> {
+        let corrupt = LeafError::Corrupt;
         let Some(fences) = self.fences() else {
             return Ok(());
         };
@@ -238,8 +238,8 @@ impl Page {
     }
 
     /// Records must be strictly increasing and inside the fences.
-    fn check_record_order(&self) -> Result<(), PageError> {
-        let corrupt = PageError::Corrupt;
+    fn check_record_order(&self) -> Result<(), LeafError> {
+        let corrupt = LeafError::Corrupt;
         if !self.iter().is_sorted_by(|a, b| a.key < b.key) {
             return Err(corrupt("record keys are not strictly increasing"));
         }

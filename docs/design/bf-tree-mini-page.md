@@ -4,7 +4,7 @@ A BF-Tree leaf is a durable **base page** plus at most one in-memory
 **mini-page** (BF-Tree paper, §§3.1, 5). The mini-page buffers writes and
 caches records for that leaf. The crate `bf-tree-mini-page` provides the pure
 page-overlay primitives (`SizeClasses`, `MiniPage`, `MiniPageMut`, `scan`) on
-top of `bf-tree-page` alone, while `LeafMap` in `bf-tree` owns the
+top of `bf-tree-leaf-node` alone, while `LeafFrames` in `bf-tree` owns the
 `CircularBuffer` block lifecycle (`buffer` and `relocate_mini`).
 
 ```text
@@ -15,7 +15,7 @@ inner nodes  -->  LeafId  -->  logical leaf = base page + (0 or 1) mini-page
 
 ## Roles and records
 
-Both roles use the [shared page format](bf-tree-pages.md).
+Both roles use the [shared page format](bf-tree-leaf-nodes.md).
 
 | Role | Fences | Record kinds | Capacity |
 | --- | --- | --- | --- |
@@ -56,18 +56,18 @@ A `Delete` of an unbuffered key leaves a tombstone, because the base page may
 hold the key. A clean record never replaces a dirty one, which is newer than
 the base page.
 
-`LeafMap::buffer()` owns creation, compaction, cold-clean eviction, and growth:
+`LeafFrames::buffer()` owns creation, compaction, cold-clean eviction, and growth:
 
 ```mermaid
 flowchart TD
-    B[LeafMap::buffer] --> V["validate key non-empty & smallest_for(record)"]
+    B[LeafFrames::buffer] --> V["validate key non-empty & smallest_for(record)"]
     V --> E{leaf has Mini block?}
     E -->|no| A["alloc first_class, MiniPageMut::init, apply -> Buffered"]
     E -->|yes| T["mini.apply in place"]
     T -->|Applied / SkippedDirty| D[Buffered / SkippedDirty]
-    T -->|PageFull and holes| K["mini.compact, retry apply once -> Buffered"]
-    K -->|still PageFull| G
-    T -->|PageFull, no holes, or RecordTooLarge| G["clean over dirty key? -> SkippedDirty"]
+    T -->|NodeFull and holes| K["mini.compact, retry apply once -> Buffered"]
+    K -->|still NodeFull| G
+    T -->|NodeFull, no holes, or RecordTooLarge| G["clean over dirty key? -> SkippedDirty"]
     G -->|no| N{"next = classes.next(cap)?"}
     N -->|None: at M| NM[NeedsMerge: block unchanged]
     N -->|Some next| S["sum kept_other + record -> needed"]
@@ -82,18 +82,18 @@ flowchart TD
   `copy_initialize_to`). Dirty records and referenced clean records are always
   kept, and the overwritten entry for `key` (if present) is excluded during
   `copy_if` so the grown page has zero dead holes.
-- **At most one allocation per call.** `LeafMap::buffer()` computes the exact
+- **At most one allocation per call.** `LeafFrames::buffer()` computes the exact
   post-eviction byte usage `kept_other + record` before allocating and jumps
   straight to `max(next, smallest_for(kept_other + record))`.
 - **Nothing changes on failure.** Full circular buffer (`Ok(None)`),
   `WriteOutcome::NeedsMerge`, `WriteOutcome::SkippedDirty`, and invalid-record
   errors (`EmptyKey`, `RecordTooLarge`) all leave the leaf's block unchanged.
-- **Second-chance relocation.** `LeafMap::relocate_mini(leaf)` copies a
+- **Second-chance relocation.** `LeafFrames::relocate_mini(leaf)` copies a
   mini-page into a fresh same-size block at the tail of the
   [circular buffer](bf-tree-circular-buffer.md), dropping unreferenced clean
   records and clearing reference bits. If the buffer has no room, the existing
   block stays intact.
-- **Zero `unsafe`.** `bf-tree-mini-page` depends only on `bf-tree-page` and
+- **Zero `unsafe`.** `bf-tree-mini-page` depends only on `bf-tree-leaf-node` and
   `thiserror`, with zero `unsafe` code.
 
 ## Size classes and the admission rule
@@ -122,8 +122,8 @@ succeeds.
 ## Reference bits
 
 Each slot's clock reference bit lives directly in bit 15 of the 8-byte `Slot`
-(`Page([AtomicU8])`; see [shared pages](bf-tree-pages.md#safety-and-verification)).
-`Page::get_marking` loads slot byte 5 with `Relaxed` ordering and runs
+(`LeafNode([AtomicU8])`; see [shared pages](bf-tree-leaf-nodes.md#safety-and-verification)).
+`LeafNode::get_marking` loads slot byte 5 with `Relaxed` ordering and runs
 `fetch_or(0x80)` only if clear, so repeated hits avoid dirtying the cache line
 and concurrent readers under the leaf's shared lock commute safely. Inserting
 or compacting slots moves each bit automatically with its slot; copying into a
@@ -155,7 +155,7 @@ pub(super) struct LeafEntry {
 pub(super) enum Residency<'e> {
     Base,
     Mini(MiniPage<'e>),
-    Full(&'e Page),
+    Full(&'e LeafNode),
 }
 ```
 
@@ -163,8 +163,8 @@ pub(super) enum Residency<'e> {
   `RwLock<LeafEntry>` within 64 bytes and making invalid residency combinations
   unrepresentable.
 - `residency()` views the block in place via `MiniPage::from_atomic` or
-  `Page::from_atomic(block.as_atomic_bytes())`.
-- `LeafMap::buffer` and `LeafMap::relocate_mini` operate directly on
+  `LeafNode::from_atomic(block.as_atomic_bytes())`.
+- `LeafFrames::buffer` and `LeafFrames::relocate_mini` operate directly on
   `CachedBlock::Mini(block)`, bumping `version` on every write or block change.
 
 ### Writes, merges, and relocation
@@ -174,14 +174,14 @@ without reading the base page.
 
 ```mermaid
 flowchart TD
-    A["route, X-lock leaf, validate route"] --> B["LeafMap::buffer"]
+    A["route, X-lock leaf, validate route"] --> B["LeafFrames::buffer"]
     B -->|"Buffered or SkippedDirty"| Z[relocate if aging, done]
     B -->|"None: buffer full"| P["drop every guard, make_room, route again"]
     P --> A
     B -->|NeedsMerge| C["merge_leaf: take mini-page, load base into scratch"]
     C --> D["base.merge_batch_in_place(mini.dirty())"]
     D -->|Ok| E["write_through leaf"]
-    D -->|PageFull| F["split_leaf: fresh X-locked right leaf, base.merge_batch_split, write_through both, install"]
+    D -->|NodeFull| F["split_leaf: fresh X-locked right leaf, base.merge_batch_split, write_through both, install"]
     E --> G["free mini-page block"]
     F --> G
     G --> H["place record into owning half under held locks"]
@@ -191,7 +191,7 @@ flowchart TD
 - **Merge.** `Tree::merge_leaf` runs under X on the reachable leaf. If
   `mini.is_clean()`, the block is freed with no disk I/O. Otherwise it loads
   the base page, calls `base.merge_batch_in_place(mini.dirty())` (falling back
-  to `base.merge_batch_split(right, mini.dirty())` on `PageFull`), writes the
+  to `base.merge_batch_split(right, mini.dirty())` on `NodeFull`), writes the
   result through, installs any split separator, and frees the mini-page block.
   On any error it puts the mini-page block back into the entry.
 - **Placement under held locks.** After a merge, both halves remain X-locked;
@@ -214,7 +214,7 @@ flowchart TD
   page before committing ([persistence](bf-tree-persistence.md#the-checkpoint-protocol)).
   Dropping a tree discards buffered records and returns all blocks to the
   circular buffer.
-- `check_invariants` verifies each mini-page is a valid unfenced `Page` with
+- `check_invariants` verifies each mini-page is a valid unfenced `LeafNode` with
   `classes.contains(mini.capacity())` and every key inside the leaf's fences.
 
 ## Verification

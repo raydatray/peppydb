@@ -1,7 +1,7 @@
 load("//build:defs.bzl", "peppy_rust_library")
 
 peppy_rust_library(
-    name = "bf-tree-page",
+    name = "bf-tree-leaf-node",
     deps = [
         "//lib/bf-tree-node-id:bf-tree-node-id",
         "//third-party/rust:crc32c",

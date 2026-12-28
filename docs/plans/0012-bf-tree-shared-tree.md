@@ -4,7 +4,7 @@
 
 **Design references:** [Tree structure](../design/bf-tree-structure.md),
 [leaf storage](../design/bf-tree-leaf-store.md),
-[shared pages](../design/bf-tree-pages.md),
+[shared pages](../design/bf-tree-leaf-nodes.md),
 [inner nodes](../design/bf-tree-inner-nodes.md),
 [build system](../design/build-system.md). This stack creates the
 [concurrency design](../design/bf-tree-concurrency.md).

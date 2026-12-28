@@ -5,7 +5,7 @@ use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use super::{PageNumber, StoreError};
-use bf_tree_page::Page;
+use bf_tree_leaf_node::LeafNode;
 
 /// Magic bytes at the start of every superblock copy.
 pub const MAGIC: [u8; 8] = *b"PEPPYBF\0";
@@ -77,7 +77,7 @@ impl Superblock {
     /// Check that the page size is a legal page capacity and that every
     /// field fits its encoding.
     pub fn validate(&self) -> Result<(), StoreError> {
-        Page::check_capacity(self.page_size)
+        LeafNode::check_capacity(self.page_size)
             .map_err(|_| StoreError::InvalidSuperblock("page size is not a valid page capacity"))?;
 
         if self.inner_capacity > self.page_size {

@@ -1,24 +1,24 @@
 use bf_tree_sync::atomic::Ordering;
 
-use super::leaf_map::{LeafWrite, Locked, Scratch, WriteOutcome, with_scratch};
+use super::leaf_frames::{LeafWrite, Locked, Scratch, WriteOutcome, with_scratch};
 use super::maintain::has_clean_mini;
 use super::{Tree, TreeError};
 use bf_tree_circular_buffer::Kind;
+use bf_tree_leaf_node::{LeafError, LeafNode, RecordKind, RecordState};
 use bf_tree_mini_page::MiniPage;
 use bf_tree_node_id::LeafId;
-use bf_tree_page::{Page, PageError, RecordKind, RecordState};
 
 /// Apply one record to a full page, which is the complete leaf: `Insert`
 /// upserts and `Delete` removes; clean kinds change nothing. Returns whether
-/// a byte changed. `PageFull` leaves the page unchanged.
-fn write_full(page: &mut Page, key: &[u8], state: RecordState<'_>) -> Result<bool, PageError> {
+/// a byte changed. `NodeFull` leaves the page unchanged.
+fn write_full(page: &mut LeafNode, key: &[u8], state: RecordState<'_>) -> Result<bool, LeafError> {
     match state.kind() {
         RecordKind::Insert => {}
         RecordKind::Delete => return page.remove(key),
         RecordKind::Cache | RecordKind::Phantom => return Ok(false),
     }
     match page.upsert(key, state) {
-        Err(PageError::PageFull) if page.compact() > 0 => {
+        Err(LeafError::NodeFull) if page.compact() > 0 => {
             page.upsert(key, state)?;
         }
         result => {
@@ -170,7 +170,7 @@ impl Tree {
                     }
                     return Ok(Some(WriteOutcome::Buffered));
                 }
-                Err(PageError::PageFull) => self.leaves.release_full(leaf)?,
+                Err(LeafError::NodeFull) => self.leaves.release_full(leaf)?,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -239,7 +239,7 @@ impl Tree {
                         .write_through(&mut [(leaf.id(), &mut scratch.page[..n])])?;
                     return Ok(None);
                 }
-                Err(PageError::PageFull) => {}
+                Err(LeafError::NodeFull) => {}
                 Err(error) => return Err(error.into()),
             }
             let mut separator = Vec::new();
@@ -276,12 +276,12 @@ impl Tree {
         &self,
         left: LeafId,
         scratch: &mut Scratch,
-        merge: impl FnOnce(&mut Page, &mut [u8]) -> Result<Vec<u8>, TreeError>,
+        merge: impl FnOnce(&mut LeafNode, &mut [u8]) -> Result<Vec<u8>, TreeError>,
     ) -> Result<Split<'_>, TreeError> {
         let n = self.config.leaf_capacity;
         let right = self.leaves.alloc()?;
         let result = (|| {
-            let page = Page::from_bytes_mut(&mut scratch.page[..n]);
+            let page = LeafNode::from_bytes_mut(&mut scratch.page[..n]);
             let separator = merge(page, &mut scratch.right[..n])?;
             let mut pages = [
                 (left, &mut scratch.page[..n]),

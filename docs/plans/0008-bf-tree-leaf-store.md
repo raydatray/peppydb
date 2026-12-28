@@ -3,7 +3,7 @@
 **Status:** Completed
 
 **Design references:** [Project direction](../design/architecture.md),
-[shared pages](../design/bf-tree-pages.md),
+[shared pages](../design/bf-tree-leaf-nodes.md),
 [tree structure](../design/bf-tree-structure.md).
 
 **Parent roadmap:** [BF-Tree implementation](0002-bf-tree-roadmap.md), milestone 4.
@@ -420,7 +420,7 @@ None.
 - [x] Diff 7: bulk build and tiling check.
 - [x] Diff 8: open.
 - [x] Diff 9: end-to-end tests and documentation.
-- [x] Add `docs/design/bf-tree-leaf-store.md`; update `bf-tree-pages.md`
+- [x] Add `docs/design/bf-tree-leaf-store.md`; update `bf-tree-leaf-nodes.md`
   (validation boundary) and `bf-tree-structure.md` (ownership); tick the roadmap.
 
 ## Discoveries and plan changes

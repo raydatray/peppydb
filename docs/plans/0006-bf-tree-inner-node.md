@@ -3,7 +3,7 @@
 **Status:** Complete
 
 **Design references:** [Project direction](../design/architecture.md),
-[shared pages and logical keys](../design/bf-tree-pages.md),
+[shared pages and logical keys](../design/bf-tree-leaf-nodes.md),
 [inner nodes](../design/bf-tree-inner-nodes.md).
 
 **Parent roadmap:** [BF-Tree implementation](0002-bf-tree-roadmap.md), milestone 3.
@@ -552,7 +552,7 @@ concurrency, checkpointing) can refer to it. Upstream means Microsoft revision
 `f442e617`.
 
 **Confirmed prior decision.** Inner nodes use a separate format and do not
-wrap `Page` (plan 0003 "Page roles"; `design/bf-tree-pages.md`). `Page` records
+wrap `Page` (plan 0003 "Page roles"; `design/bf-tree-leaf-nodes.md`). `Page` records
 carry a kind tag, value length, reference bit, two-byte preview, and a
 fence-derived prefix; a separator needs none of those and needs `n + 1`
 children for `n` keys. Only the `zerocopy`-over-caller-bytes technique and

@@ -89,11 +89,11 @@ fn write_store(path: &PathBuf, config: TreeConfig, leaves: u64) -> u64 {
                 .then_some(upper.as_slice())
                 .map_or(Fence::Unbounded, Fence::Key),
         };
-        let page = Page::init_with_fences(&mut page, fences).unwrap();
+        let page = LeafNode::init_with_fences(&mut page, fences).unwrap();
         for key in first..first + PER_LEAF {
             page.upsert(
                 &key.to_be_bytes(),
-                bf_tree_page::RecordState::Insert(&value),
+                bf_tree_leaf_node::RecordState::Insert(&value),
             )
             .unwrap();
         }

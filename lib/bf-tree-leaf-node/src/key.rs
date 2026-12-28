@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 /// value.
 ///
 /// ```
-/// use bf_tree_page::KeyRef;
+/// use bf_tree_leaf_node::KeyRef;
 ///
 /// let key = KeyRef::from(b"acct/123".as_slice());
 /// assert_eq!(key.len(), 8);

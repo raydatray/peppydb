@@ -11,7 +11,7 @@ replicated, sharded key-value database with a storage engine built on our own
 3. **Sharding:** Partition the database into multiple replicated shards while
     preserving one logical database for applications.
 
-The embedded engine starts with [shared BF-Tree pages](bf-tree-pages.md), the
+The embedded engine starts with [shared BF-Tree pages](bf-tree-leaf-nodes.md), the
 packed record-storage primitive for base leaves and mini-pages.
 Routing uses [packed inner nodes](bf-tree-inner-nodes.md), a separate format
 with variable-length separators and typed child references. The
@@ -64,4 +64,4 @@ API with its generated code, whatever the language.
 Later: `bin/peppydb-placement` (Go).
 
 Each component exposes one entry crate. Buck2 visibility rules stop other
-components from depending on internal crates, such as `bf-tree-page`.
+components from depending on internal crates, such as `bf-tree-leaf-node`.

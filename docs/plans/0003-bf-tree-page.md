@@ -3,7 +3,7 @@
 **Status:** Complete.
 
 **Design references:** [Project direction](../design/architecture.md),
-[shared BF-Tree pages](../design/bf-tree-pages.md).
+[shared BF-Tree pages](../design/bf-tree-leaf-nodes.md).
 
 **Parent roadmap:** [BF-Tree implementation](0002-bf-tree-roadmap.md).
 
@@ -441,7 +441,7 @@ must compile and pass its focused tests without placeholder implementations.
   `zerocopy` slice type over the `Header` and the record area, plus `PageError`,
   `init`, and space accounting. Derive the `Display` and
   `std::error::Error` implementations for `PageError` with `thiserror`. Add the
-  page design note, `docs/design/bf-tree-pages.md`: the page layout, the header,
+  page design note, `docs/design/bf-tree-leaf-nodes.md`: the page layout, the header,
   and `Page` as the base type for planned role types.
 - **Tests:** Every supported capacity, including sizes that are not powers of
   two, on an unaligned buffer; initial field values at raw byte offsets; invalid

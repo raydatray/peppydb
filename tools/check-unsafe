@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 # Crate directories that may contain unsafe code, one per line.
 ALLOWLIST="
 lib/bf-tree-circular-buffer
-lib/bf-tree-page
+lib/bf-tree-leaf-node
 "
 
 attr='(allow|warn|expect)[[:space:]]*\([^)]*unsafe_code'

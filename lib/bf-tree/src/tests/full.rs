@@ -3,7 +3,7 @@
 
 use super::store::counting;
 use super::*;
-use crate::leaf_map::{Locked, Residency};
+use crate::leaf_frames::{Locked, Residency};
 
 /// Test configuration with write-load full pages on.
 fn config(leaf: usize, inner: usize, key: usize, value: usize) -> TreeConfig {
@@ -175,5 +175,5 @@ fn relocation_copies_a_full_page_and_keeps_it_dirty() {
 
 #[test]
 fn the_entry_stays_within_a_cache_line() {
-    assert!(size_of::<bf_tree_sync::RwLock<crate::leaf_map::LeafEntry>>() <= 64);
+    assert!(size_of::<bf_tree_sync::RwLock<crate::leaf_frames::LeafEntry>>() <= 64);
 }

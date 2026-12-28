@@ -2,11 +2,11 @@
 
 **Status:** Complete
 
-**Design references:** [Shared pages](../design/bf-tree-pages.md) (roles
+**Design references:** [Shared pages](../design/bf-tree-leaf-nodes.md) (roles
 table, reference bit, splitting), [tree structure](../design/bf-tree-structure.md#admission-rule)
 (admission rule), [build system](../design/build-system.md) (crate
 boundaries). This stack creates `docs/design/bf-tree-mini-page.md` and
-updates `bf-tree-pages.md`.
+updates `bf-tree-leaf-nodes.md`.
 
 **Parent roadmap:** [BF-Tree implementation](0002-bf-tree-roadmap.md), milestone 5
 (first stack; [plan 0013](0013-bf-tree-mini-tree.md) completes the milestone).
@@ -66,7 +66,7 @@ classes, and disappears at a merge.
 
 ### Roles and record kinds
 
-All leaf-level pages share the [page format](../design/bf-tree-pages.md).
+All leaf-level pages share the [page format](../design/bf-tree-leaf-nodes.md).
 Two roles exist in this stack; the full-page cache arrives in 0015.
 
 | Role | Fences | `backing_leaf` | Record kinds | Capacity |
@@ -83,7 +83,7 @@ Two roles exist in this stack; the full-page cache arrives in 0015.
 
 A base page never stores a tombstone: a merge drops it after it removes the
 base key. This is tighter than the "Insert and Delete" row that
-`bf-tree-pages.md` plans for `BasePage`; diff 12 corrects that row.
+`bf-tree-leaf-nodes.md` plans for `BasePage`; diff 12 corrects that row.
 Clean records always equal what the base page says, because the mini-page
 is discarded at every merge. Therefore a merge applies only dirty records.
 
@@ -619,7 +619,7 @@ Twelve diffs. Page changes come first, each buildable with the existing tree.
 - **Purpose:** The leaf-set oracle model that later stacks extend, and the
   documentation.
 - **Core changes:** `tests/model.rs`; `docs/design/bf-tree-mini-page.md`;
-  roles table and reference-bit text in `bf-tree-pages.md`; roadmap update.
+  roles table and reference-bit text in `bf-tree-leaf-nodes.md`; roadmap update.
 - **Verification:** The model passes across configurations; workspace checks.
 
 ## Open questions
@@ -681,7 +681,7 @@ empty and maximum values. After each checked step:
 - [x] Diff 11: `LeafRef` and `LeafMut`.
 - [x] Diff 12: leaf-set model and documentation.
 - [x] Stack-wide verification; create `bf-tree-mini-page.md`; update
-  `bf-tree-pages.md` and the roadmap.
+  `bf-tree-leaf-nodes.md` and the roadmap.
 
 ## Discoveries and plan changes
 

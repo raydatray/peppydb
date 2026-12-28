@@ -1,6 +1,6 @@
 use super::*;
 
-fn assert_model(page: &Page, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
+fn assert_model(page: &LeafNode, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
     let before = page.as_bytes().to_vec();
     let capacity = before.len();
     let payload_bytes: usize = model
@@ -59,7 +59,12 @@ fn assert_model(page: &Page, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
     assert_eq!(page.as_bytes(), before);
 }
 
-fn model_insert(page: &mut Page, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8], value: &[u8]) {
+fn model_insert(
+    page: &mut LeafNode,
+    model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    key: &[u8],
+    value: &[u8],
+) {
     if model.contains_key(key) {
         return;
     }
@@ -70,11 +75,11 @@ fn model_insert(page: &mut Page, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, key: &[
         .map(|(key, value)| 8 + key.len() + value.len())
         .sum();
     let expected = if key.is_empty() {
-        Err(PageError::EmptyKey)
+        Err(LeafError::EmptyKey)
     } else if required > usable {
-        Err(PageError::RecordTooLarge)
+        Err(LeafError::RecordTooLarge)
     } else if used + required > usable {
-        Err(PageError::PageFull)
+        Err(LeafError::NodeFull)
     } else {
         Ok(UpsertOutcome::Inserted)
     };
@@ -128,7 +133,7 @@ fn deterministic_sequences_match_ordered_map() {
             let profiles_n = if cfg!(miri) { 1 } else { 2 };
             for profile in 0..profiles_n {
                 let mut storage = vec![0xa5; capacity];
-                let page = Page::init(&mut storage).unwrap();
+                let page = LeafNode::init(&mut storage).unwrap();
                 let mut model = BTreeMap::new();
                 assert_model(page, &model);
                 model_insert(page, &mut model, b"", b"");
@@ -244,15 +249,15 @@ impl MutationModel {
         8 + key.len() - self.prefix_len + stored_value
     }
 
-    fn key_error(&self, key: &[u8]) -> Option<PageError> {
+    fn key_error(&self, key: &[u8]) -> Option<LeafError> {
         if key.is_empty() {
-            return Some(PageError::EmptyKey);
+            return Some(LeafError::EmptyKey);
         }
         if self.fences.is_some_and(|fences| {
             matches!(fences.lower, Fence::Key(lower) if key < lower)
                 || matches!(fences.upper, Fence::Key(upper) if key >= upper)
         }) {
-            Some(PageError::KeyOutOfRange)
+            Some(LeafError::KeyOutOfRange)
         } else {
             None
         }
@@ -267,7 +272,13 @@ impl MutationModel {
         self.structural_bytes() + records
     }
 
-    fn write(&mut self, page: &mut Page, key: &[u8], state: RecordState<'_>, skip_existing: bool) {
+    fn write(
+        &mut self,
+        page: &mut LeafNode,
+        key: &[u8],
+        state: RecordState<'_>,
+        skip_existing: bool,
+    ) {
         let incoming = ModelRecord::new(state);
         let old = self.records.get(key);
         let key_error = self.key_error(key);
@@ -287,11 +298,11 @@ impl MutationModel {
         let expected = if let Some(error) = key_error {
             Err(error)
         } else if required > self.capacity - self.structural_bytes() {
-            Err(PageError::RecordTooLarge)
+            Err(LeafError::RecordTooLarge)
         } else if skip_existing && old.is_some() {
             Ok(UpsertOutcome::Skipped)
         } else if allocation > self.gap {
-            Err(PageError::PageFull)
+            Err(LeafError::NodeFull)
         } else {
             Ok(if old.is_some() {
                 UpsertOutcome::Replaced
@@ -324,7 +335,7 @@ impl MutationModel {
         }
     }
 
-    fn remove(&mut self, page: &mut Page, key: &[u8]) {
+    fn remove(&mut self, page: &mut LeafNode, key: &[u8]) {
         let expected = self
             .key_error(key)
             .map_or_else(|| Ok(self.records.contains_key(key)), Err);
@@ -339,13 +350,13 @@ impl MutationModel {
         }
     }
 
-    fn compact(&mut self, page: &mut Page) {
+    fn compact(&mut self, page: &mut LeafNode) {
         let packed_gap = self.capacity - self.packed_bytes();
         assert_eq!(page.compact(), packed_gap - self.gap);
         self.gap = packed_gap;
     }
 
-    fn check(&self, page: &Page) {
+    fn check(&self, page: &LeafNode) {
         let bytes = page.as_bytes().to_vec();
         assert_eq!(page.len(), self.records.len());
         assert_eq!(page.is_empty(), self.records.is_empty());
@@ -394,7 +405,7 @@ impl MutationModel {
             (Some(b"abcd".as_slice()), Some(b"b".as_slice())),
         ] {
             if start.zip(end).is_some_and(|(start, end)| start > end) {
-                assert_eq!(page.range(start, end).err(), Some(PageError::InvalidRange));
+                assert_eq!(page.range(start, end).err(), Some(LeafError::InvalidRange));
             } else {
                 let expected: Vec<_> = expected
                     .iter()
@@ -580,8 +591,8 @@ fn mixed_mutations_match_physical_and_logical_models() {
             for &seed in seeds {
                 let mut storage = vec![0xcc; capacity + 1];
                 let page = match fences {
-                    None => Page::init(&mut storage[1..]).unwrap(),
-                    Some(fences) => Page::init_with_fences(&mut storage[1..], fences).unwrap(),
+                    None => LeafNode::init(&mut storage[1..]).unwrap(),
+                    Some(fences) => LeafNode::init_with_fences(&mut storage[1..], fences).unwrap(),
                 };
                 let flags = page.header().count_and_flags.get() | 0x2000;
                 page.header_mut().count_and_flags.set(flags);
@@ -652,7 +663,7 @@ fn fenced_compaction_preserves_counts_above_255_and_mixed_states() {
     for (fences, key_prefix) in profiles {
         let key = |index: u16| [key_prefix, &index.to_be_bytes()].concat();
         let mut storage = [0; 4096];
-        let page = Page::init_with_fences(&mut storage, fences).unwrap();
+        let page = LeafNode::init_with_fences(&mut storage, fences).unwrap();
         let flags = page.header().count_and_flags.get() | 0x2000;
         page.header_mut().count_and_flags.set(flags);
         page.as_bytes_mut()[8..32].fill(0xa5);

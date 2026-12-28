@@ -18,7 +18,7 @@ fn initialize_all_capacities_on_unaligned_buffers() {
     for capacity in capacities {
         // Offset by one byte so the header's u64 fields are misaligned.
         let mut storage = vec![0xa5; capacity + 1];
-        let page = Page::init(&mut storage[1..]).unwrap();
+        let page = LeafNode::init(&mut storage[1..]).unwrap();
         assert_eq!(page.len(), 0);
         assert!(page.is_empty());
         assert_eq!(page.capacity(), capacity);
@@ -43,8 +43,8 @@ fn invalid_initialization_preserves_bytes() {
     for capacity in [0, 1, 16, 32, 63, 65, 96, 1000, 4095, 4097, 4160, 8192] {
         let mut storage = vec![0xa5; capacity];
         assert_eq!(
-            Page::init(&mut storage).err(),
-            Some(PageError::InvalidCapacity)
+            LeafNode::init(&mut storage).err(),
+            Some(LeafError::InvalidCapacity)
         );
         assert_eq!(storage, vec![0xa5; capacity]);
     }
@@ -53,7 +53,7 @@ fn invalid_initialization_preserves_bytes() {
 #[test]
 fn seal_stamps_leaf_write_seq_and_detects_any_flipped_byte() {
     let mut bytes = vec![0; 256];
-    let page = Page::init(&mut bytes).unwrap();
+    let page = LeafNode::init(&mut bytes).unwrap();
     assert_eq!(page.leaf(), None);
     for raw in [0, 1, 4096, u64::from(u32::MAX) - 1] {
         let leaf = LeafId::new(raw).unwrap();
@@ -65,7 +65,7 @@ fn seal_stamps_leaf_write_seq_and_detects_any_flipped_byte() {
     for raw in [u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX - 1] {
         assert_eq!(
             page.seal(LeafId::new(raw).unwrap(), 99),
-            Err(PageError::LeafIdTooLarge)
+            Err(LeafError::LeafIdTooLarge)
         );
         assert_eq!(page.leaf(), stamped, "a rejected stamp changes nothing");
         assert_eq!(page.header().write_seq.get(), 41);
@@ -76,7 +76,7 @@ fn seal_stamps_leaf_write_seq_and_detects_any_flipped_byte() {
         upper: Fence::Unbounded,
     };
     let mut bytes = vec![0; 256];
-    let page = Page::init_with_fences(&mut bytes, unbounded).unwrap();
+    let page = LeafNode::init_with_fences(&mut bytes, unbounded).unwrap();
     page.upsert(b"b".as_slice(), RecordState::Insert(b"value"))
         .unwrap();
     assert!(
@@ -109,7 +109,7 @@ fn seal_stamps_leaf_write_seq_and_detects_any_flipped_byte() {
 fn worked_examples_match_golden_bytes() {
     // Unfenced insert layout.
     let mut storage = [0; 128];
-    let page = Page::init(&mut storage).unwrap();
+    let page = LeafNode::init(&mut storage).unwrap();
     page.upsert(b"30".as_slice(), RecordState::Insert(b"cat"))
         .unwrap();
     page.upsert(b"10".as_slice(), RecordState::Insert(b"dog"))
@@ -129,7 +129,7 @@ fn worked_examples_match_golden_bytes() {
 
     // Prefix-compressed fenced layout.
     let mut storage = [0; 128];
-    let page = Page::init_with_fences(
+    let page = LeafNode::init_with_fences(
         &mut storage,
         Fences {
             lower: Fence::Key(b"acct/100"),
@@ -156,14 +156,14 @@ fn worked_examples_match_golden_bytes() {
 
 #[test]
 fn fence_initialization_errors_and_empty_upper_fence() {
-    let cases: [(usize, Fences<&[u8]>, PageError); 5] = [
+    let cases: [(usize, Fences<&[u8]>, LeafError); 5] = [
         (
             63,
             Fences {
                 lower: Fence::Key(b"b"),
                 upper: Fence::Key(b"a"),
             },
-            PageError::InvalidCapacity,
+            LeafError::InvalidCapacity,
         ),
         (
             64,
@@ -171,7 +171,7 @@ fn fence_initialization_errors_and_empty_upper_fence() {
                 lower: Fence::Key(b"a"),
                 upper: Fence::Key(b"a"),
             },
-            PageError::InvalidFences,
+            LeafError::InvalidFences,
         ),
         (
             64,
@@ -179,7 +179,7 @@ fn fence_initialization_errors_and_empty_upper_fence() {
                 lower: Fence::Key(b"b"),
                 upper: Fence::Key(b"a"),
             },
-            PageError::InvalidFences,
+            LeafError::InvalidFences,
         ),
         (
             64,
@@ -187,7 +187,7 @@ fn fence_initialization_errors_and_empty_upper_fence() {
                 lower: Fence::Key(&[b'a'; 17]),
                 upper: Fence::Unbounded,
             },
-            PageError::FencesTooLarge,
+            LeafError::FencesTooLarge,
         ),
         (
             64,
@@ -195,13 +195,13 @@ fn fence_initialization_errors_and_empty_upper_fence() {
                 lower: Fence::Key(&[b'a'; 10]),
                 upper: Fence::Key(&[b'b'; 7]),
             },
-            PageError::FencesTooLarge,
+            LeafError::FencesTooLarge,
         ),
     ];
     for (capacity, fences, error) in cases {
         let mut storage = vec![0x5a; capacity];
         assert_eq!(
-            Page::init_with_fences(&mut storage, fences).err(),
+            LeafNode::init_with_fences(&mut storage, fences).err(),
             Some(error)
         );
         assert_eq!(storage, vec![0x5a; capacity]);
@@ -209,7 +209,7 @@ fn fence_initialization_errors_and_empty_upper_fence() {
 
     // Finite empty upper fence accepts no nonempty key.
     let mut storage = [0; 64];
-    let page = Page::init_with_fences(
+    let page = LeafNode::init_with_fences(
         &mut storage,
         Fences {
             lower: Fence::Unbounded,
@@ -220,14 +220,14 @@ fn fence_initialization_errors_and_empty_upper_fence() {
     assert_eq!(page.get(b"a"), None);
     assert_eq!(
         page.upsert(b"a".as_slice(), RecordState::Insert(b"")),
-        Err(PageError::KeyOutOfRange)
+        Err(LeafError::KeyOutOfRange)
     );
 }
 
 #[test]
 fn logical_views_borrow_the_page_rather_than_the_view() {
     let mut storage = [0; 128];
-    let page = Page::init_with_fences(
+    let page = LeafNode::init_with_fences(
         &mut storage,
         Fences {
             lower: Fence::Key(b"acct/100"),
@@ -237,7 +237,7 @@ fn logical_views_borrow_the_page_rather_than_the_view() {
     .unwrap();
     page.upsert(b"acct/123".as_slice(), RecordState::Insert(b"v"))
         .unwrap();
-    let page: &Page = page;
+    let page: &LeafNode = page;
     let (lower, upper, record) = {
         let fences = page.fences().unwrap();
         let (Fence::Key(lower), Fence::Key(upper)) = (fences.lower, fences.upper) else {
@@ -299,7 +299,7 @@ fn key_ref_segmentation_and_cmp_short() {
 #[test]
 fn unequal_previews_do_not_access_payloads() {
     let mut storage = [0; 128];
-    let page = Page::init(&mut storage).unwrap();
+    let page = LeafNode::init(&mut storage).unwrap();
     page.upsert(b"ab".as_slice(), RecordState::Insert(b""))
         .unwrap();
     // Out-of-bounds offset would panic if `search` touched the payload.
@@ -311,7 +311,7 @@ fn unequal_previews_do_not_access_payloads() {
 #[test]
 fn out_of_range_and_empty_gets_return_none() {
     let mut bytes = vec![0; 256];
-    let page = Page::init_with_fences(
+    let page = LeafNode::init_with_fences(
         &mut bytes,
         Fences {
             lower: Fence::Key(&b"b"[..]),
@@ -333,12 +333,12 @@ fn out_of_range_and_empty_gets_return_none() {
 #[test]
 fn concurrent_get_marking_is_data_race_free() {
     let mut bytes = vec![0; 512];
-    let page = Page::init(&mut bytes).unwrap();
+    let page = LeafNode::init(&mut bytes).unwrap();
     for i in 0..16u8 {
         page.upsert([b'k', i].as_slice(), RecordState::Cache(&[i; 8]))
             .unwrap();
     }
-    let page: &Page = page;
+    let page: &LeafNode = page;
     std::thread::scope(|scope| {
         for thread in 0..4u8 {
             scope.spawn(move || {
@@ -359,7 +359,7 @@ fn concurrent_get_marking_is_data_race_free() {
 #[test]
 fn deletion_clears_value_len_and_compaction_reclaims_it() {
     let mut storage = [0; 64];
-    let page = Page::init(&mut storage).unwrap();
+    let page = LeafNode::init(&mut storage).unwrap();
     page.upsert(b"k".as_slice(), RecordState::Insert(&[7; 23]))
         .unwrap();
     assert_eq!(page.compact(), 0);
@@ -377,7 +377,7 @@ fn deletion_clears_value_len_and_compaction_reclaims_it() {
 #[test]
 fn upsert_if_skips_and_push_record_accepts_split_key_ref() {
     let mut storage = [0; 128];
-    let page = Page::init(&mut storage).unwrap();
+    let page = LeafNode::init(&mut storage).unwrap();
     let split_key = KeyRef::new(b"acct/", b"42");
     page.push_record(RecordRef {
         key: split_key,

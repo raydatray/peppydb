@@ -6,8 +6,8 @@ use std::ops::Range;
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use bf_tree_leaf_node::KeyRef;
 use bf_tree_node_id::{ChildRef, InnerId, LeafId};
-use bf_tree_page::KeyRef;
 
 pub const HEADER_BYTES: usize = 24;
 

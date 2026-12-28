@@ -22,17 +22,17 @@ changing the layout. The tree
 stays log-agnostic: it persists no log, and it defines the contract that any
 log meets.
 Related documents:
-[leaf storage](bf-tree-leaf-store.md) (the `LeafMap`, `load_base`,
+[leaf storage](bf-tree-leaf-store.md) (the `LeafFrames`, `load_base`,
 `write_through`, and the tree lifecycle),
-[shared pages](bf-tree-pages.md) (the page header and validation), and
+[shared pages](bf-tree-leaf-nodes.md) (the page header and validation), and
 [concurrency](bf-tree-concurrency.md) (the lock order, including the
 write-through gate, and the shareable store contract).
 
 The code is in `lib/bf-tree-store/src/` (`lib.rs`: `PageNumber`,
 `PageStore`, `StoreError`; `superblock.rs`: the codec; `file.rs` and
-`mem.rs`: the backends), `lib/bf-tree-page/src/` (`layout.rs`: the
+`mem.rs`: the backends), `lib/bf-tree-leaf-node/src/` (`layout.rs`: the
 header; `lib.rs`: stamp, sequence, and checksum accessors), and
-`lib/bf-tree/src/` (`leaf_map.rs`: the page table, `load_base`,
+`lib/bf-tree/src/` (`leaf_frames.rs`: the page table, `load_base`,
 `write_through`, the superseded list, the free pin, and the gate; `lib.rs`:
 `Tree::checkpoint`, `checkpoint_with`, the commit step, and `TreeError`;
 `write.rs`: the sequence closure; `apply.rs`: `Op`, `Entry`, `Log`,
@@ -336,7 +336,7 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
 
 The tree calls `alloc` in `write_through` and in the checkpoint (inner-node
 and table pages). It calls `free` in three places: the checkpoint's free step
-(superseded pages that a commit covers), `LeafMap::discard` (a failed split's
+(superseded pages that a commit covers), `LeafFrames::discard` (a failed split's
 right half), and `Tree::open` (every unreachable page).
 
 ## Direct I/O
@@ -481,35 +481,35 @@ The header is 32 bytes. Bytes `8..32`:
 | `24..28` | `leaf: U32` | The leaf that a stored base page belongs to. `NO_LEAF = u32::MAX` means none |
 | `28..32` | `crc: U32` | CRC32C of the whole page with bytes `28..32` (`CRC_RANGE`) taken as zero |
 
-- `Page::leaf()` returns `Option<LeafId>`. `Page::seal(leaf, write_seq)`
+- `LeafNode::leaf()` returns `Option<LeafId>`. `LeafNode::seal(leaf, write_seq)`
   stamps `leaf`, stamps `write_seq`, and writes `crc` in one call, returning
-  `PageError::LeafIdTooLarge` if `leaf.raw() >= u32::MAX`.
+  `LeafError::LeafIdTooLarge` if `leaf.raw() >= u32::MAX`.
 - An all-zero header reads as `leaf() == Some(LeafId(0))`, not `None`,
   because the sentinel is `u32::MAX`. An all-zero page still fails its
   checksum, so no load accepts it as leaf 0.
 - The checksum covers every byte of the page: the header, including
   `write_seq` and `leaf`, the slot directory, the payloads, and the free
-  gap. `bf_tree_page::verify_stored_checksum(&[u8])` works on raw bytes that
+  gap. `bf_tree_leaf_node::verify_stored_checksum(&[u8])` works on raw bytes that
   may not be a valid page: it reads only the `crc` field and computes the CRC
   over the slice length, never over a `capacity` read from a possibly
   damaged header.
-- `bf_tree_page::raw_header_stamps(&[u8])` returns `(write_seq, leaf)` from
+- `bf_tree_leaf_node::raw_header_stamps(&[u8])` returns `(write_seq, leaf)` from
   the raw header of bytes that may be damaged, without any check. Only tests
   use it.
 
 ### Who stamps and seals
 
-`LeafMap::write_through` is the only place that stamps and seals a page
+`LeafFrames::write_through` is the only place that stamps and seals a page
 for the store. For each page, it calls `page.seal(id, seq)` as the last
 change, and then writes the page. The checksum therefore covers both stamps.
 
 The checksum is valid only for bytes as stored:
 
-- `Page::init` and `Page::init_with_fences` set `write_seq` to zero, `leaf`
+- `LeafNode::init` and `LeafNode::init_with_fences` set `write_seq` to zero, `leaf`
   to none, and `crc` to zero.
 - Split and merge outputs inherit `write_seq` and `leaf` and clear `crc` to
   zero. In-place changes (upserts, removals, compaction) leave the stored
-  `crc` stale. No page operation seals except `Page::seal`.
+  `crc` stale. No page operation seals except `LeafNode::seal`.
 - Mini-pages are never written to the store. Nothing stamps or seals them.
 - A full page loaded from the store keeps the stored stamps and `crc`.
   Direct writes make the `crc` stale. Its next write-through stamps and
@@ -530,8 +530,8 @@ store, and nothing on the in-memory write path.
 2. The store reads the page.
 3. `verify_stored_checksum` on the raw bytes, before any structural check.
    A mismatch is `CorruptLeaf { id, reason: "checksum mismatch" }`.
-4. In debug builds, the full `Page::validate`. In every build, the O(1)
-   `Page::check_header`. A failure is `CorruptLeaf { id, reason }`.
+4. In debug builds, the full `LeafNode::validate`. In every build, the O(1)
+   `LeafNode::check_header`. A failure is `CorruptLeaf { id, reason }`.
 5. `leaf() == Some(id)`. A mismatch is
    `CorruptLeaf { id, reason: "names another leaf" }`. It catches a
    page-table bug or a misdirected write on the first load.
@@ -557,7 +557,7 @@ remains: later per-page metadata needs a larger header or a page trailer.
 ## The leaf-to-page table
 
 ```rust
-pub(super) struct LeafMap {
+pub(super) struct LeafFrames {
     store: Box<dyn PageStore>,
     entries: Table<RwLock<LeafEntry>>,
     /// Page number of each leaf's stored page, or `NO_PAGE` (`u64::MAX`).
@@ -586,12 +586,12 @@ pub(super) struct LeafMap {
   `alloc` sets `NO_PAGE`, `write_through` swaps in the fresh page number on
   every write, and `discard` resets it to `NO_PAGE`. Readers load it under
   the shared (S) or X lock.
-- `open` loads the table from the `LeafTable` and passes it to `LeafMap` as
+- `open` loads the table from the `LeafTable` and passes it to `LeafFrames` as
   one `Option<PageNumber>` per leaf ID.
 
 ## Leaf ID allocation
 
-- `LeafMap::alloc` takes the next index from the atomic counter `next`,
+- `LeafFrames::alloc` takes the next index from the atomic counter `next`,
   grows `entries` and `pages` to it, resets the entry, sets `NO_PAGE`, and
   returns the fresh leaf under X. The store is not involved: the leaf's
   first `write_through` allocates its page.
@@ -626,7 +626,7 @@ pub(super) fn write_through(&self, pages: &mut [(LeafId, &mut [u8])]) -> Result<
     let seq = self.write_seq.fetch_add(1, Ordering::AcqRel) + 1;
     let (first, rest) = pages.split_first_mut().expect("at least one page");
     for (id, bytes) in rest.iter_mut().chain([first]) {
-        let page: &mut Page = zerocopy::FromBytes::mut_from_bytes(bytes)?;
+        let page: &mut LeafNode = zerocopy::FromBytes::mut_from_bytes(bytes)?;
         page.set_write_seq(seq);
         page.set_leaf(Some(*id))?;
         page.seal(); // last: the checksum covers the stamps
@@ -675,7 +675,7 @@ pub(super) fn write_through(&self, pages: &mut [(LeafId, &mut [u8])]) -> Result<
   frequency bounds file growth. Freed pages are reused before the file
   grows, and the file never shrinks.
 
-`LeafMap::discard` gives up a fresh, never-reachable split half. If the
+`LeafFrames::discard` gives up a fresh, never-reachable split half. If the
 half was written, `discard` writes a zero page over it, frees it, and empties the
 leaf's page number.
 
@@ -685,7 +685,7 @@ The tree keeps three counters:
 
 | Counter | Where | Drawn or advanced by | Committed as |
 | --- | --- | --- | --- |
-| `write_seq` | `LeafMap` | each `write_through` call, under the gate | `W` (`State::write_seq`) |
+| `write_seq` | `LeafFrames` | each `write_through` call, under the gate | `W` (`State::write_seq`) |
 | `last_seq` | `Tree` | each `put` or `remove` (`fetch_add`), and each external sequence (`fetch_max`), before the effect; see [One sequence space](#one-sequence-space) | not committed; given to the pre-commit hook as `captured_seq` |
 | `applied` | `Tree` | `fetch_max` with the write's sequence after the leaf lock is released | `N` (`State::applied_seq`) |
 
@@ -800,7 +800,7 @@ The code is `Tree::checkpoint_with` and `Tree::commit_written` in
    is dirty. Other leaves need nothing. The pass holds one leaf lock at a
    time, plus a split's fresh right half.
 5. **`commit_written`.** Copy [the cut](#the-cut) with the gate held
-   exclusively (`LeafMap::write_watermark_with`). Release the gate, and write
+   exclusively (`LeafFrames::write_watermark_with`). Release the gate, and write
    the dirty inner nodes and the changed table pages to fresh pages. Sync the
    store. Call the hook with
    `CommitPoint { applied_seq: N, captured_seq: max(A, N) }`; a hook error
@@ -832,7 +832,7 @@ it holds the gate:
 
 | Map | From | To | Recorded by |
 | --- | --- | --- | --- |
-| `Frames.dirty` | `InnerId` | version last published | `Frames::alloc`, and the drop of a `FrameWrite` with a draft |
+| `InnerFrames.dirty` | `InnerId` | version last published | `InnerFrames::alloc`, and the drop of a `FrameWrite` with a draft |
 | `Superseded.dirty_chunks` | `LeafTable` chunk | latest write sequence | `write_through` |
 
 - **The cut leaves the entries in place.** After the commit, an entry is
@@ -1403,7 +1403,7 @@ Test paths are relative to each crate's `src/`. Tree tests are in
 | Guarantee | Tests |
 | --- | --- |
 | The CRC32C matches the RFC 3720 check values (`"123456789"` gives `0xE3069283`; 32 zero bytes give `0x8A9136AA`) | `bf-tree-store` `tests/crc.rs`: `crc32c_matches_the_rfc_3720_check_value` |
-| The leaf stamp round trips, including `None`, and IDs from `u32::MAX` are `LeafIdTooLarge` | `bf-tree-page` `tests/layout.rs`: `the_leaf_stamp_round_trips_and_rejects_ids_beyond_32_bits` |
+| The leaf stamp round trips, including `None`, and IDs from `u32::MAX` are `LeafIdTooLarge` | `bf-tree-leaf-node` `tests/layout.rs`: `the_leaf_stamp_round_trips_and_rejects_ids_beyond_32_bits` |
 | The write sequence round trips and survives compaction and splits | `tests/layout.rs`: `the_write_sequence_round_trips_and_survives_rebuilds` |
 | A sealed page verifies, and any single flipped byte fails verification | `tests/layout.rs`: `a_sealed_checksum_detects_any_flipped_byte` (every byte of a 256-byte page) |
 | Split outputs inherit the stamp and a stale checksum; only the tree seals | `tests/layout.rs`: `split_outputs_inherit_the_leaf_stamp_and_the_stale_checksum` |
@@ -1414,7 +1414,7 @@ Test paths are relative to each crate's `src/`. Tree tests are in
 | Short, ragged, and foreign files are rejected; pages start after the 8 KiB area | `tests/file.rs`: `short_and_ragged_files_are_rejected`, `foreign_superblocks_are_rejected`, `alloc_extends_the_file_after_the_superblock_area` |
 | Both backends share the contract: dense zero pages, freed pages keep their bytes and are reused first, freed and unknown pages are rejected, commits follow the current checkpoint | `tests/contract.rs`: `alloc_hands_out_dense_zeroed_pages`, `freed_pages_keep_their_bytes_and_are_reused_before_growth`, `freed_pages_reject_writes_and_double_frees`, `unknown_pages_are_rejected`, `commits_must_follow_the_current_checkpoint`, and the threaded scenarios |
 | `Tree::create` requires an empty store with the default state | `bf-tree` `tests/store.rs`: `create_checks_the_store_against_the_configuration`, `create_rejects_a_store_with_a_committed_state` |
-| A reopened `FileStore` tree rebuilds the same page table; every stored page is stamped with its leaf, sealed, and overlays nothing; the tree equals its oracle and passes `check_invariants` | `tests/store.rs`: `reopen_rebuilds_the_page_table_from_the_stamps` (600 keys) |
+| A reopened `FileStore` tree rebuilds the same page table; every stored page is stamped with its leaf, sealed, and overlays nothing; the tree equals its oracle and passes `check_invariants` | `tests/store.rs`: `reopen_restores_every_page_number` (600 keys) |
 | Leaf IDs stop at the 32-bit limit with `TooManyLeaves`, and nothing grows | `tests/store.rs`: `leaf_ids_stop_at_the_32_bit_stamp_limit` |
 | A flipped byte fails the load and `verify_leaves` with `CorruptLeaf` ("checksum mismatch"); a page naming another leaf, no leaf, or a huge ID fails with "names another leaf"; holes stay unused; zero pages are reused after open | `tests/damage.rs`: `a_flipped_byte_fails_the_load_and_verify_leaves`, `a_page_naming_another_leaf_fails_the_load`, `a_stored_page_without_a_leaf_or_with_a_huge_leaf_id_fails_verify_leaves`, `holes_stay_unused_and_zero_pages_are_reused_after_open`, `a_hole_below_the_largest_leaf_stays_freed_after_open` |
 | Open rejects a damaged `LeafTable`, `InnerTable`, or inner node, an invalid configuration, and a store with no commit | `tests/open.rs`: `open_rejects_corrupt_tables_and_inner_nodes_and_verify_leaves_catches_leaf_damage`, `open_rejects_invalid_superblock_and_uncommitted_store`; `bf-tree-node-table` `tests/mod.rs`: `load_rejects_corrupt_crc_magic_and_cycles` |
@@ -1430,7 +1430,7 @@ Test paths are relative to each crate's `src/`. Tree tests are in
 | After checkpoints and a reopen, each leaf has one page and the counter continues above every page | `tests/shadow.rs`: `after_flush_and_reopen_each_leaf_has_one_page_and_sequences_continue` (`FileStore`) |
 | Open uses the committed copy of a leaf and frees the others | `tests/shadow.rs`: `open_keeps_the_newest_copy_of_a_leaf_and_releases_older_ones` |
 | Open reads no leaf page, and a checkpoint without splits writes no inner node | `tests/open.rs`: `open_reads_zero_leaf_pages_and_non_splitting_checkpoint_writes_zero_inner_nodes` |
-| Splits between a cut and its commit, or before an aborted commit, reach the next commit | `tests/checkpoint.rs`: `splits_during_or_before_a_failed_checkpoint_reach_the_next_commit`; `tests/frames.rs`: `dirty_tracking_follows_published_versions`; `spec/Checkpoint.tla`: `DirtyNotLost` |
+| Splits between a cut and its commit, or before an aborted commit, reach the next commit | `tests/checkpoint.rs`: `splits_during_or_before_a_failed_checkpoint_reach_the_next_commit`; `tests/inner_frames.rs`: `dirty_tracking_follows_published_versions`; `spec/Checkpoint.tla`: `DirtyNotLost` |
 | Rewriting one leaf many times records its table chunk once | `tests/shadow.rs`: `rewriting_a_leaf_records_its_table_chunk_once` |
 | The committed cut never holds half a split, and no pinned page is freed | `spec/Checkpoint.tla`: `CommittedCutConsistent`, `PinnedPagesPreserved` |
 | File growth: `n` write-throughs of a leaf hold `n + 1` pages until a checkpoint, and then the `n` replaced pages are reused | `tests/shadow.rs`: `a_leaf_written_through_n_times_holds_n_plus_one_pages_until_a_checkpoint` |
@@ -1566,7 +1566,7 @@ for `Io::Direct`.
 ## The CRC32C source
 
 Superblocks and pages use the `crc32c` crate (`crc32c = "0.6"` in
-`third-party/rust/Cargo.toml`). `bf-tree-store` and `bf-tree-page` depend on
+`third-party/rust/Cargo.toml`). `bf-tree-store` and `bf-tree-leaf-node` depend on
 `//third-party/rust:crc32c`. The crate uses hardware CRC instructions
 (SSE 4.2 and ARMv8 CRC). Its build script generates the CRC tables in
 `OUT_DIR` and sets the `armsimd` cfg on aarch64, so

@@ -236,8 +236,8 @@ fn crashes_with_checkpoints_beside_writers_recover_after_replay() {
 /// `put` or `remove` as the tree does it, returning the sequence.
 fn apply_seq(tree: &Tree, op: &Op) -> Result<u64, TreeError> {
     let state = match op {
-        Op::Put(_, value) => bf_tree_page::RecordState::Insert(value),
-        Op::Remove(_) => bf_tree_page::RecordState::Delete,
+        Op::Put(_, value) => bf_tree_leaf_node::RecordState::Insert(value),
+        Op::Remove(_) => bf_tree_leaf_node::RecordState::Delete,
     };
     let key = match op {
         Op::Put(key, _) | Op::Remove(key) => key,

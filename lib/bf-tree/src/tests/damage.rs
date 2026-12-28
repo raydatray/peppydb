@@ -178,7 +178,7 @@ fn a_hole_below_the_largest_leaf_stays_freed_after_open() {
     let right = tree.leaves.alloc().unwrap();
     let id = right.id();
     let mut bytes = vec![0; 256];
-    Page::init_with_fences(
+    LeafNode::init_with_fences(
         &mut bytes,
         Fences {
             lower: Fence::Key(b"zz"),

@@ -1,9 +1,9 @@
 use super::inner::Anchor;
-use super::leaf_map::{LeafWrite, Locked, Residency, with_scratch};
+use super::leaf_frames::{LeafWrite, Locked, Residency, with_scratch};
 use super::{Tree, TreeError};
+use bf_tree_leaf_node::RecordState;
 use bf_tree_mini_page::Lookup;
 use bf_tree_node_id::LeafId;
-use bf_tree_page::RecordState;
 
 /// A leaf chosen by routing, and what validates the route.
 #[derive(Clone, Copy, Debug)]

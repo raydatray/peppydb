@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::store::counting;
 use super::*;
-use crate::leaf_map::Residency;
+use crate::leaf_frames::Residency;
 
 /// Page mode: every base-served read promotes.
 fn config(leaf: usize, inner: usize, key: usize, value: usize) -> TreeConfig {
@@ -16,7 +16,7 @@ fn config(leaf: usize, inner: usize, key: usize, value: usize) -> TreeConfig {
 }
 
 fn residency(tree: &Tree, id: LeafId) -> &'static str {
-    use crate::leaf_map::Locked;
+    use crate::leaf_frames::Locked;
     match tree.leaves.read(id).unwrap().residency() {
         Residency::Base => "base",
         Residency::Mini(_) => "mini",

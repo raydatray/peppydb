@@ -8,7 +8,7 @@ published paper's design.
 
 Read [the BF-Tree overview](bf-tree.md) for the relationship between mini-pages,
 base leaves, and the buffer pool. peppydb's implemented guarantees belong in
-[the shared-page design](../design/bf-tree-pages.md).
+[the shared-page design](../design/bf-tree-leaf-nodes.md).
 [Plan 0004](../plans/0004-bf-tree-page-mutation.md) records how these mechanisms
 inform peppydb's page-mutation stack.
 

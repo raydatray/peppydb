@@ -3,7 +3,7 @@
 **Status:** Complete
 
 **Design references:** [Leaf storage](../design/bf-tree-leaf-store.md),
-[shared pages](../design/bf-tree-pages.md),
+[shared pages](../design/bf-tree-leaf-nodes.md),
 [build system](../design/build-system.md). This stack created the
 [persistence design](../design/bf-tree-persistence.md).
 
@@ -458,7 +458,7 @@ commit.
   add `PageError::LeafIdTooLarge`; add the `crc32c` dependency and run
   `tools/autocargo`. Split, merge, and compaction copy both fields as they
   copy the other header fields today; no rebuild helper seals. The
-  `bf-tree-pages.md` header table changes in diff 8.
+  `bf-tree-leaf-nodes.md` header table changes in diff 8.
 - **Verification:** `set_leaf` and `leaf` round trip, including `None`;
   `seal` then `verify_checksum` holds; flipping any one byte (header, slot,
   payload, or free gap) makes `verify_checksum` fail; `set_leaf` with raw
@@ -537,7 +537,7 @@ commit.
 - **Core changes:** Create `docs/design/bf-tree-persistence.md` (layout,
   superblock, `State`, base-page identity, page checksums, the leaf limit,
   the CRC32C source). Update `bf-tree-leaf-store.md` (page-number
-  addressing, no zeroing, the page table) and `bf-tree-pages.md` (header
+  addressing, no zeroing, the page table) and `bf-tree-leaf-nodes.md` (header
   table with `leaf` and `crc`, field roles, and the CPR note). Tick the
   roadmap.
 - **Verification:** The documents agree with the tests; all workspace

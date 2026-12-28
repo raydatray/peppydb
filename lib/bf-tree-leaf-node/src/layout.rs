@@ -1,9 +1,9 @@
 //! On-page binary layout: 32-byte `Header`, 8-byte `Slot`, vocabulary types
 //! (`RecordKind`, `RecordState`, `RecordRef`, `Fence`, `Fences`), and the
-//! `Page([AtomicU8])` wrapper.
+//! `LeafNode([AtomicU8])` wrapper.
 //!
-//! This is the only module in `bf-tree-page` that allows `unsafe` code:
-//! `#[repr(transparent)]` casts between `[AtomicU8]` and `Page`, and
+//! This is the only module in `bf-tree-leaf-node` that allows `unsafe` code:
+//! `#[repr(transparent)]` casts between `[AtomicU8]` and `LeafNode`, and
 //! disjoint read-only borrows of the immutable header and payload regions.
 
 #![allow(unsafe_code)]
@@ -113,8 +113,8 @@ pub struct RecordRef<'p> {
 
 /// A page bound. A finite empty key is distinct from an unbounded endpoint.
 ///
-/// [`Page::init_with_fences`] accepts full keys as `Fence<&[u8]>`;
-/// [`Page::fences`] returns logical views as `Fence<KeyRef>`.
+/// [`LeafNode::init_with_fences`] accepts full keys as `Fence<&[u8]>`;
+/// [`LeafNode::fences`] returns logical views as `Fence<KeyRef>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fence<K> {
     /// Negative infinity for a lower fence; positive infinity for an upper fence.
@@ -295,35 +295,35 @@ impl Slot {
 /// mini-pages. Any buffer alignment works.
 ///
 /// Backing the view with `[AtomicU8]` makes concurrent reader updates to slot
-/// bit 15 (`ref_bit`, via [`Page::get_marking`]) sound under a shared leaf lock
+/// bit 15 (`ref_bit`, via [`LeafNode::get_marking`]) sound under a shared leaf lock
 /// while header and payload regions stay read-only.
 #[repr(transparent)]
-pub struct Page([AtomicU8]);
+pub struct LeafNode([AtomicU8]);
 
-impl Page {
-    /// View a trusted slice of atomic bytes as a [`Page`]. Panics if shorter
+impl LeafNode {
+    /// View a trusted slice of atomic bytes as a [`LeafNode`]. Panics if shorter
     /// than a page header.
     pub fn from_atomic(bytes: &[AtomicU8]) -> &Self {
         assert!(bytes.len() >= HEADER_BYTES, "buffer holds no page header");
 
         let ptr = bytes as *const [AtomicU8] as *const Self;
 
-        // SAFETY: `Page` is `#[repr(transparent)]` over `[AtomicU8]`.
+        // SAFETY: `LeafNode` is `#[repr(transparent)]` over `[AtomicU8]`.
         unsafe { &*ptr }
     }
 
-    /// View a trusted mutable slice of atomic bytes as a [`Page`]. Panics if
+    /// View a trusted mutable slice of atomic bytes as a [`LeafNode`]. Panics if
     /// shorter than a page header.
     pub fn from_atomic_mut(bytes: &mut [AtomicU8]) -> &mut Self {
         assert!(bytes.len() >= HEADER_BYTES, "buffer holds no page header");
 
         let ptr = bytes as *mut [AtomicU8] as *mut Self;
 
-        // SAFETY: `Page` is `#[repr(transparent)]` over `[AtomicU8]`.
+        // SAFETY: `LeafNode` is `#[repr(transparent)]` over `[AtomicU8]`.
         unsafe { &mut *ptr }
     }
 
-    /// View a trusted mutable byte slice as a [`Page`]. Panics if shorter than
+    /// View a trusted mutable byte slice as a [`LeafNode`]. Panics if shorter than
     /// a page header.
     pub fn from_bytes_mut(bytes: &mut [u8]) -> &mut Self {
         Self::from_atomic_mut(AtomicU8::from_mut_slice(bytes))
@@ -339,7 +339,7 @@ impl Page {
         AtomicU8::get_mut_slice(&mut self.0)
     }
 
-    /// Borrow the 32-byte header. Header bytes are never mutated under `&Page`.
+    /// Borrow the 32-byte header. Header bytes are never mutated under `&LeafNode`.
     pub(crate) fn header(&self) -> &Header {
         let head = &self.0[..HEADER_BYTES];
         let ptr: *const u8 = head.as_ptr().cast();
@@ -479,9 +479,9 @@ impl Page {
         }
     }
 }
-impl fmt::Debug for Page {
+impl fmt::Debug for LeafNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Page")
+        f.debug_struct("LeafNode")
             .field("capacity", &self.capacity())
             .field("len", &self.len())
             .field("free_bytes", &self.free_bytes())

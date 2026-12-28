@@ -1,9 +1,9 @@
 use std::iter::FusedIterator;
 use std::ops::ControlFlow;
 
-use super::leaf_map::{Locked, Residency, with_scratch};
+use super::leaf_frames::{Locked, Residency, with_scratch};
 use super::{Tree, TreeError};
-use bf_tree_page::Fence;
+use bf_tree_leaf_node::Fence;
 
 /// One leaf's live records in range, copied, and where the scan continues.
 type LeafRecords = (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>);
@@ -100,7 +100,10 @@ impl Tree {
 
 impl Tree {
     /// Lock the leaf that owns `key` shared: route, lock, validate, retry.
-    pub(super) fn read_leaf(&self, key: &[u8]) -> Result<super::leaf_map::LeafRead<'_>, TreeError> {
+    pub(super) fn read_leaf(
+        &self,
+        key: &[u8],
+    ) -> Result<super::leaf_frames::LeafRead<'_>, TreeError> {
         loop {
             let route = self.route(key);
             let leaf = self.leaves.read(route.leaf)?;
@@ -118,7 +121,7 @@ impl Tree {
         &self,
         leaf: &'p impl Locked,
         buf: &'p mut [u8],
-    ) -> Result<&'p bf_tree_page::Page, TreeError> {
+    ) -> Result<&'p bf_tree_leaf_node::LeafNode, TreeError> {
         match leaf.residency() {
             Residency::Full(page) => Ok(page),
             _ => Ok(self.leaves.load_base(leaf, buf)?),
@@ -145,7 +148,7 @@ fn check_range(start: Option<&[u8]>, end: Option<&[u8]>) -> Result<(), TreeError
 
 /// Where a scan continues after a leaf with upper fence `upper`: its key if
 /// it is finite and below `end`.
-fn next_leaf(upper: Fence<bf_tree_page::KeyRef<'_>>, end: Option<&[u8]>) -> Option<Vec<u8>> {
+fn next_leaf(upper: Fence<bf_tree_leaf_node::KeyRef<'_>>, end: Option<&[u8]>) -> Option<Vec<u8>> {
     match upper {
         Fence::Key(upper) if end.is_none_or(|end| upper.cmp_bytes(end).is_lt()) => {
             Some(upper.to_vec())
