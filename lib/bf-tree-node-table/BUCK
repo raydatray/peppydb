@@ -1,0 +1,15 @@
+load("//build:defs.bzl", "peppy_rust_library")
+
+peppy_rust_library(
+    name = "bf-tree-node-table",
+    deps = [
+        "//lib/bf-tree-store:bf-tree-store",
+        "//third-party/rust:crc32c",
+        "//third-party/rust:thiserror",
+        "//third-party/rust:zerocopy",
+    ],
+    test_deps = [
+        "//lib/bf-tree-store-mem:bf-tree-store-mem",
+    ],
+    visibility = ["//lib/bf-tree:"],
+)

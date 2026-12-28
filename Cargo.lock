@@ -232,6 +232,17 @@ name = "bf-tree-node-id"
 version = "0.1.0"
 
 [[package]]
+name = "bf-tree-node-table"
+version = "0.1.0"
+dependencies = [
+ "bf-tree-store",
+ "bf-tree-store-mem",
+ "crc32c",
+ "thiserror",
+ "zerocopy",
+]
+
+[[package]]
 name = "bf-tree-page"
 version = "0.1.0"
 dependencies = [
