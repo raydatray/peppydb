@@ -58,7 +58,8 @@ flowchart LR
     Tree --> Map["LeafMap"]
     Map --> E["Table&lt;RwLock&lt;LeafEntry&gt;&gt;: freed, block, refs, version, dirty"]
     Map --> GT["gate: RwLock, write_seq: AtomicU64"]
-    Map --> SS["superseded: Mutex of page numbers and snapshot pins"]
+    Map --> SS["superseded: Mutex of page numbers, dirty chunks, and snapshot pins"]
+    F --> DF["dirty: Mutex of InnerId to version"]
     Map --> CB["CircularBuffer: Mutex&lt;State&gt; + slab"]
     Map --> PS["Box&lt;dyn PageStore&gt;: Send + Sync, &amp;self"]
     Tree -. per thread .-> S["thread-local Scratch: page, right"]
@@ -98,9 +99,10 @@ struct Inner {
 | Lock | Type | Protects | Taken by |
 | --- | --- | --- | --- |
 | Leaf lock | `RwLock<LeafEntry>`, one per `LeafId` | the entry (`freed`, `block`, `refs`, `version`, `dirty`), the mini-page or full-page bytes in its block, and the leaf's base page in the store | reads and scans (S), writes, merges, splits, and relocation (X), the checkpoint pass and eviction (X, by ID), `maintain`, the deferred retry, and `evict_if_clean` (X, by ID, `try_write` only) |
-| Checkpointing mutex | `Mutex<()>` in `Tree` | one checkpoint at a time: the next checkpoint id, the pre-commit hook, and the free step | `Tree::checkpoint_with` (which `checkpoint` calls), for the whole call; `create` commits before the tree is shared, without it |
-| Write-through gate | `RwLock<()>` in `LeafMap` | the write watermark: no write-through is in flight while it is held exclusively | `LeafMap::write_through` (S, for the whole call); `LeafMap::write_watermark_with` in the checkpoint (X, for two loads: `W` and `last_seq`) |
-| `superseded` mutex | `Mutex<Superseded>` in `LeafMap`: `pages: Vec<(PageNumber, u64)>` and `pins: usize` | the list of replaced pages and their replacing sequences, and the count of snapshot pins | `write_through` (push), `take_superseded_through` (drain, or nothing while `pins > 0`), `pin_frees` (increment), and `FreePin::drop` (decrement); the pages are freed after it is released |
+| Checkpointing mutex | `Mutex<PersistedTables>` in `Tree` | one checkpoint at a time: the next checkpoint id, the in-memory side of both node tables, the pre-commit hook, and the free step | `Tree::checkpoint_with` (which `checkpoint` calls), for the whole call; `create` commits before the tree is shared, without it |
+| Write-through gate | `RwLock<()>` in `LeafMap` | the checkpoint's cut: no write-through or split install is in flight while it is held exclusively | `LeafMap::write_through` (S, for the whole call); `Tree::split_leaf` (S, across the leaf writes and `Inner::install`); `LeafMap::write_watermark_with` in the checkpoint (X, while it copies the cut) |
+| `superseded` mutex | `Mutex<Superseded>` in `LeafMap`: `pages`, `dirty_chunks`, and `pins` | the replaced pages and their replacing sequences, the dirty `LeafTable` chunks and their latest sequences, and the count of snapshot pins | `write_through` (record), the cut (`dirty_chunks`), `clear_dirty_chunks_through`, `record_superseded`, `take_superseded_through` (drain, or nothing while `pins > 0`), `pin_frees` (increment), and `FreePin::drop` (decrement); the pages are freed after it is released |
+| Dirty-frame mutex | `Mutex<BTreeMap<InnerId, u64>>` in `Frames` | the version of each inner node changed since its last commit | `Frames::alloc` and `FrameWrite::drop` (record), the cut (`dirty_snapshots`), `mark_persisted` (compare and remove) |
 | Sequencing latch | `AtomicU8` in `Tree` (not a lock) | the sequence source: unset, internal, or external | `Tree::claim`, one compare-and-swap at the start of every write, before any leaf lock; `open` starts it unset |
 | Frame version lock | `AtomicU64` in each `Frame` | the frame's image: only the holder publishes a new one | `Inner::install`, through `Inner::confirm` and `FrameRef::write`; readers only load the version |
 | `root_grow` | `Mutex<()>` in `Inner` | replacement of the root word | `Inner::install`, only when the split node is the root |
@@ -181,8 +183,14 @@ struct Frames { table: Table<Frame>, next: AtomicUsize, capacity: usize }
   the new frame before it returns the `InnerId`. A fresh frame is complete
   at version 0 and is never locked: no other thread can reach it until a
   published parent image or the root word names it. `Inner::alloc_with`
-  builds the image in place through a closure; root growth and the bulk
-  build on open use it.
+  builds the image in place through a closure for root growth. `Tree::open`
+  uses `Frames::alloc_persisted`, which does not mark the frame dirty.
+- **Dirty frames.** `Frames.dirty` maps each `InnerId` changed since its last
+  commit to the version it was changed to. `Frames::alloc` and the drop of a
+  `FrameWrite` with a draft record it, the latter while the version is still
+  odd, so entries for one frame arrive in version order. A checkpoint reads
+  the map instead of scanning the frames
+  ([persistence](bf-tree-persistence.md#the-cut)).
 - **Frames are never freed.** Inner nodes only split, so an `InnerId` never
   names a different node, and version validation has no ABA problem (a
   value that changes and changes back). A later merge of inner nodes must
@@ -231,11 +239,11 @@ level.
 flowchart LR
     Z["0 checkpointing mutex"] --> A["1 reachable leaf lock, at most one"]
     A --> B["2 fresh leaf lock, split only"]
-    B --> C["3 frame write locks, bottom-up by level"]
-    C --> D["4 root_grow"]
-    D --> G["5 write-through gate"]
-    G --> E["6 store free list, FileStore commit mutex"]
-    E --> F["7 superseded mutex, Table growth, MemStore page mutex, store state mutex, circular-buffer mutex"]
+    B --> G["3 write-through gate"]
+    G --> C["4 frame write locks, bottom-up by level"]
+    C --> D["5 root_grow"]
+    D --> E["6 store free list, FileStore commit mutex"]
+    E --> F["7 superseded mutex, dirty-frame mutex, Table growth, MemStore page mutex, store state mutex, circular-buffer mutex"]
 ```
 
 - Rank 0 is the checkpointing mutex. `Tree::checkpoint` takes it first,
@@ -251,22 +259,19 @@ flowchart LR
 - Rank 1 is the leaf that routing named. An operation holds at most one.
 - Rank 2 is the right half of a split. It is freshly allocated and no
   separator names it yet.
-- Rank 3 is the frame write locks. Only `Inner::install` takes them, while
+- Rank 3 is the write-through gate. A write-through takes it shared, under
+  the X locks of the leaves it writes. A split keeps it through
+  `Inner::install`, so frame locks and `root_grow` are taken under it. The
+  checkpoint takes it exclusively in `write_watermark_with`, holding only the
+  checkpointing mutex, and releases it once it has copied
+  [the cut](bf-tree-persistence.md#the-cut).
+- Rank 4 is the frame write locks. Only `Inner::install` takes them, while
   it holds the lock of the node whose split it propagates: the leaf X locks
   at the bottom, then the frame below. It takes them bottom-up, at most one
   per level. A frame that `confirm` rejects is released before the next
   candidate is locked. Fresh frames are never locked.
-- Rank 4 is `root_grow`. `install` takes it only while it holds the current
+- Rank 5 is `root_grow`. `install` takes it only while it holds the current
   root's lock: the root leaf's X lock, or the root frame's write lock.
-- Rank 5 is the write-through gate. `write_through` takes it shared for
-  its whole duration, under the X locks of the leaves it writes and never
-  under a frame lock or `root_grow`: a split calls `write_through` before
-  `install`. Under the shared gate it takes only rank 6 and 7 locks
-  (`alloc`, `write`, a `free` of a failed page, and the `superseded` push),
-  and it waits for nothing else. The checkpoint takes the gate exclusively
-  in `write_watermark_with`, holding only the checkpointing mutex, with no
-  leaf or frame lock, and releases it after two atomic loads: `W` and
-  `last_seq` (plan 0019's captured sequence).
 - Ranks 6 and 7 are innermost. `MemStore::alloc` and `FileStore::alloc`
   hold the free-list mutex while they grow their page table (and
   `FileStore::alloc` while it extends the file). `free` holds it while it
@@ -285,6 +290,9 @@ flowchart LR
   leaf's X lock. `Frames::alloc` takes table growth under frame locks or
   `root_grow`. No holder of a rank 6 or 7 lock takes a leaf lock, a frame
   lock, `root_grow`, or the gate.
+- The dirty-frame mutex is innermost. A splitter takes it under the frame lock
+  it is about to release, and the checkpoint takes it in the cut and after the
+  commit. Its holder only reads or edits the map.
 - The `superseded` mutex is innermost. `write_through` pushes under it
   while it holds the gate shared, and `take_superseded_through` drains it
   under the checkpointing mutex. Its holder calls nothing: the checkpoint
@@ -318,7 +326,7 @@ lock. Scans release a leaf before they lock the next. Eviction and
 `make_room` run with no leaf lock. Plans 0014 and 0015 added no rank.
 Eviction, `maintain`, and the deferred path take a leaf lock by ID while
 they hold no other leaf lock, exactly as the checkpoint pass does. Plan
-0018 added ranks 0 and 5 and the `superseded` mutex. Plan 0019 added no
+0018 added rank 0, the gate, and the `superseded` mutex. Plan 0019 added no
 rank. The `Tree` doc comment in `lib/bf-tree/src/lib.rs` states the
 same order in seven groups (0 to 6): it merges this document's ranks 1 and
 2 into one group and names the checkpointing mutex, the gate, and the
@@ -535,8 +543,8 @@ The claims below refer to `lib/bf-tree/src/frames.rs` and
    an acquire load of the parent image or the root word therefore finds the
    frame in the table, with its image. `Table::get` is valid for every
    index obtained through such a happens-before chain, because `grow_to`
-   publishes `len` with `Release` before `alloc` returns. The bulk build on
-   open uses the same `alloc_with` before the tree is shared.
+   publishes `len` with `Release` before `alloc` returns. `open` loads frames
+   before the tree is shared.
 4. **Route validation after the leaf lock.** A leaf's range shrinks only by
    its own split. That split runs under the leaf's X lock and publishes the
    new parent image, or the new root word, before the lock is released. A
@@ -582,7 +590,7 @@ has no cycle. The cases:
 2. **A write** holds one reachable leaf. A split allocates a leaf ID (an
    atomic counter and table growth, rank 6, released before the entry is
    locked) and then X-locks the fresh leaf. Its `write_through` takes the
-   gate shared (rank 5) and allocates fresh pages for both halves under
+   gate shared (rank 3) and allocates fresh pages for both halves under
    both leaf locks (ranks 6 and 7, released before `alloc` returns).
    No route names the fresh leaf. Only a thread that locks leaves by ID can
    contend for it, and such a thread must hold no other leaf lock, so it
@@ -598,13 +606,13 @@ has no cycle. The cases:
    waits for it holding nothing.
 4. **The gate.** A write-through waits for the gate shared while it holds
    leaf X locks (ranks 1 and 2). The checkpoint waits for the gate
-   exclusively while it holds only rank 0. The holders of the shared gate
-   are write-throughs in flight; they wait only for rank 6 and 7 locks,
-   whose holders wait for nothing, so they finish and release the gate.
-   std's `RwLock` may block new shared requests behind the waiting
-   exclusive request. Those write-throughs then wait for two atomic loads,
-   and no cycle forms, because the checkpoint holds no lock that a
-   write-through needs.
+   exclusively while it holds only rank 0. The holders of the shared gate are
+   write-throughs and splits in flight. They wait only for higher ranks: a
+   split waits for frame locks and `root_grow`, whose holders are other
+   splits that already hold the gate, so none of them waits for it. std's
+   `RwLock` may block new shared requests behind the waiting exclusive
+   request. Those writers then wait for the copy of the cut, and no cycle
+   forms, because the checkpoint holds no lock that a writer needs.
 5. **Eviction** runs only when the evicting thread holds no leaf lock: a
    writer returns `Attempt::NeedRoom` and drops every guard before it
    calls `make_room`. `Tree::evict` then locks exactly one leaf, the

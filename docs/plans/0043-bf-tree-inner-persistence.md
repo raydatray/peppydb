@@ -1,6 +1,6 @@
 # 0043: Persisted dirty inner nodes and shadow-paged ID tables
 
-**Status:** In Progress
+**Status:** Completed
 
 **Prerequisite:** [0042: Rename and simplify `bf-tree-inner-node`](./0042-bf-tree-inner-node-v2.md)
 **Design references:** [BF-Tree inner nodes](../design/bf-tree-inner-nodes.md),
@@ -202,11 +202,9 @@ pub struct NodeTable {
 #[derive(Debug)]
 pub struct PendingFlush {
     pub root: Option<PageNumber>,
-    pub replaced: Vec<PageNumber>,
-    pub written: Vec<PageNumber>,
-    new_total_entries: usize,
-    new_level_counts: Vec<usize>,
-    updates: Vec<(usize, usize, PageNumber)>, // (level, slot_idx, new_page)
+    total_entries: usize,
+    /// The `(level, index, page)` of each written table page, sorted.
+    updates: Vec<(usize, usize, PageNumber)>,
 }
 
 #[derive(Debug)]
@@ -220,7 +218,7 @@ pub struct LoadedTable {
 - **Why `Vec`s:** `NodeTable.levels` uses `Vec` because disk size is currently
   unbounded (grows only once per `fanout` new leaves; convertible to fixed
   `Box<[PageNumber]>` once `max_file_bytes` is added). `PendingFlush` holds only
-  `O(dirty)` deltas (`updates`, `replaced`, `written`) — zero cloning of
+  `O(dirty)` deltas (`updates`) — zero cloning of
   `levels` during checkpoint. `LoadedTable` and `encode_fresh_table` run only on
   cold-path `Tree::open` and `Tree::write_snapshot`.
 - **Dynamic fanout:** At 4 KiB pages, `slots_per_page = 509` (level 0 holds 509
@@ -332,6 +330,8 @@ pub struct LoadedTable {
   delta-based `PendingFlush`, `LoadedTable`, `slots_per_page`,
   `encode_fresh_table`) supporting arbitrary-height CRC32C-checked chunk +
   directory pages with `O(dirty)` memory and disk I/O (`0 unsafe`).
+- **Core changes:** `src/lib.rs` decides which table pages to read and rewrite.
+  `src/layout.rs` defines the bytes of one page and does no I/O.
 - **Verification:** `tools/autocargo --check`,
   `tools/buck2 test //lib/bf-tree-node-table/...`.
 
@@ -388,9 +388,49 @@ pub struct LoadedTable {
 - [x] `[5/8][bf-tree-inner-persistence][node-table] extract shadow-paged bf-tree-node-table crate`
 - [x] `[6/8][bf-tree-inner-persistence][checkpoint] track dirty frames and hold gate across splits`
 - [x] `[7/8][bf-tree-inner-persistence][open] persist dirty inner nodes and tables, open and snapshot from tables`
-- [ ] `[8/8][bf-tree-inner-persistence][docs] update inner-node and persistence design docs and finalize plan`
-- [ ] Complete verification and update design docs.
+- [x] `[8/8][bf-tree-inner-persistence][docs] update inner-node and persistence design docs and finalize plan`
+- [x] Complete verification and update design docs.
 
 ## Discoveries and plan changes
 
-*(To be updated during implementation.)*
+- **`Checkpoint.tla` bounds:** Deterministic `MinPage(free_pages)` (matching
+  `PageStore::alloc()`'s free-list allocation) and `MaxCheckpoints = 3` keep
+  exhaustive checking to 3,006,088 states generated and 906,448 distinct
+  (depth 21).
+- **Standalone `bf-tree-node-table` crate:** `NodeTable` lives in its own crate
+  (`0 unsafe`), and `bf-tree` drops `crc32c` from its production `deps`.
+  `PendingFlush` holds sparse `(level, slot_idx, PageNumber)` deltas, so a
+  checkpoint clones neither table. The crate was first named
+  `bf-tree-page-table`; the review renamed it, because it finds nodes and "page"
+  should mean only a block on disk.
+- **Dirty tracking changed in review.** The first version compared
+  `Frame.persisted_ver` with `version` for every frame, so the cut was
+  `O(inner nodes)` and not `O(dirty)`. `Superseded.dirty_chunks` was a list with
+  one entry per leaf write. Both are now maps that hold one entry per changed
+  node or chunk.
+- **The version in the map is load-bearing.** With the version check removed
+  from the model's commit step, TLC reports a `DirtyNotLost` violation: a split
+  between the cut and the commit is forgotten.
+- **The leaf pass is still `O(leaves)`.** `checkpoint_with` visits every leaf ID
+  to find buffered records, without the gate. This predates the plan and is left
+  for the `LeafMap` rework.
+- **Snapshots must check what they copy.** Before this plan, `write_snapshot`
+  validated every page through `select`. The table-based version did not, so a
+  damaged leaf would have reached every replica built from the snapshot.
+- **`NodeTable` height growth:** Growing from one level to two or three clears
+  `total_entries` on the former root page and rewrites the partly filled last
+  chunk or directory. 64-byte pages (`fanout = 5`) cover it.
+- **Diffs 4 to 6 did not pass their tests on their own.** The store rejects
+  `inner_capacity > page_size` from Diff 4, but two bulk-build tests that Diff 7
+  removes still used 4096-byte inner nodes over 256-byte pages. Diff 4 now
+  adjusts them.
+- **Verification outcomes:**
+  - `tools/fmt.sh`, `tools/clippy.sh` (50 targets), and
+    `tools/autocargo --check` (24 files) are clean.
+  - TLA+: `checkpoint-tla` and `superblock-commit-tla` report no error.
+  - Affected Buck2 targets: 33 of 34 pass, including `bf-tree` (178 tests),
+    `engine` (43), and `server-raft` (75).
+  - `//lib/server:server-unittest` failed in that parallel run: two
+    leader-transfer tests timed out. It passes alone (4 of 4 runs). With three
+    copies running at once it fails with and without this stack: 12 of 30 runs
+    on the parent of Diff 1, and 5 of 15 on Diff 8.

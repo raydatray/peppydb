@@ -1381,10 +1381,10 @@ their own stack after plan 0023; the recommended design is MVCC.
   [Read consistency](#read-consistency).
 - **Durability of what a reader saw.** A value that a reader saw before
   its writer returned can be lost in a crash.
-- **Every device corruption of a committed page.** Plan 0017's page
-  CRC32C detects a damaged body, but a corrupted header that makes a
-  committed page look uncommitted or superseded is released on open
-  ([persistence](bf-tree-persistence.md#known-limit-the-header-of-a-failed-page-is-trusted)).
+- **Leaf damage at open.** Open checks the node tables and inner nodes. A
+  damaged leaf is reported when it is first read, or by
+  `Tree::verify_leaves`
+  ([persistence](bf-tree-persistence.md#open-load-the-committed-image)).
 - **A batch after a store error.** If `Tree::apply` fails with a store error
   after it started writing, the batch can be partly applied in the live
   tree. `write` returns the error without waiting. If its record becomes

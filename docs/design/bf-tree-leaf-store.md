@@ -17,7 +17,8 @@ the protocol that uses these locks.
 
 ```mermaid
 flowchart LR
-    Tree --> Inner["Inner: root word + frames, derived, in memory"]
+    Tree --> Inner["Inner: root word + versioned frames (persisted on split)"]
+    Tree --> Tables["PersistedTables: shadow-paged LeafTable &amp; InnerTable"]
     Tree --> Map["LeafMap"]
     Map --> E["Table&lt;RwLock&lt;LeafEntry&gt;&gt;: freed, cached, version"]
     Map --> PT["pages: Table&lt;AtomicU64&gt;, leaf to page number"]
@@ -33,16 +34,16 @@ flowchart LR
     Tree -. per thread .-> S["Scratch: 4 KiB-aligned page, right"]
 ```
 
-Inner nodes stay in memory and are rebuilt on open. Only leaves cross the
-store boundary. The [persistence design](bf-tree-persistence.md) records
-the durable format: the file layout, the checksummed superblock copies,
-page numbers, and the leaf stamp and checksum in every stored page
-([plan 0017](../plans/0017-bf-tree-store-format.md)), and shadow paging,
-checkpoints, and recovery
-([plan 0018](../plans/0018-bf-tree-checkpoint.md)). No base page stays in memory between operations: each
-access that needs one loads it into a thread-local scratch buffer. Writes
-buffer in mini-pages, which stay in memory until a merge writes them to the
-store.
+Inner nodes stay resident in memory for zero-lock OLC reads and are
+written to fresh pages by the next checkpoint after a split changes them,
+with the `LeafTable` and `InnerTable` pages that name them. On
+`Tree::open`, only the superblock, ID tables, and persisted `InnerNode` pages
+are read — zero leaf pages are scanned on startup. The
+[persistence design](bf-tree-persistence.md) records the durable format,
+superblock v3, shadow-paged tables, checkpoints, and crash recovery. No base
+page stays in memory between operations: each access that needs one loads it
+into a thread-local scratch buffer. Writes buffer in mini-pages, which stay in
+memory until a merge writes them to the store.
 
 ## `PageStore`
 
@@ -106,7 +107,7 @@ copies), and `bf-tree-store-sim` (`SimStore`, deterministic power-loss and
   It calls `free` in `write_through` (a fresh page whose write failed), in
   the checkpoint's free step (pages that a commit no longer references), in
   `LeafMap::discard` (the zeroed page of a failed split's right half), and
-  in `Tree::open` (zero, superseded, suspect, and erased pages)
+  in `Tree::open` (every unreachable page)
   ([persistence](bf-tree-persistence.md#the-pagestore-contract)).
 - Writes are durable only after `sync` returns.
 - `state()` returns the last committed `State`, and `commit` replaces it
@@ -123,26 +124,22 @@ copies), and `bf-tree-store-sim` (`SimStore`, deterministic power-loss and
 ### Placement
 
 Two 4096-byte superblock copies fill the first 8 KiB of a file, and page
-number `i` lives at byte offset `8192 + i * page_size`. There is no
-catalogue: the file length determines the page count, and the page number
-determines the offset. Fixed placement costs the ability to resize a page in
+number `i` lives at byte offset `8192 + i * page_size`. The file length
+determines the page count, and the page number determines the offset. Fixed placement costs the ability to resize a page in
 place, which fixed-capacity leaves never need. The
 [persistence design](bf-tree-persistence.md#on-disk-layout) records the
 layout and its alignment.
 
-A new page is all zeros, and no valid stored page is all zeros, so `open`
-recognizes a page that was allocated but never written. `FileStore` does
-not persist its free list, and `FileStore::open` does not scan: on a 96 GiB
-file one probe per page cost three minutes. A reopened store treats every
-page as live, and `Tree::open`, which reads every page anyway, returns the
-all-zero, superseded, and erased ones with `free`.
+`FileStore` does not persist its free list, and `FileStore::open` does not
+scan. A reopened store treats every page as live, and `Tree::open` frees
+every page that the committed image does not reach.
 
 ### The superblock
 
-Each superblock copy (version 2, magic `PEPPYBF\0`) records the page size,
+Each superblock copy (version 3, magic `PEPPYBF\0`) records the page size,
 the tree configuration (`inner_capacity`, `max_key_len`, and
 `max_value_len`), and the committed `State`, protected by a CRC32C. The
-[persistence design](bf-tree-persistence.md#superblock-version-2) records
+[persistence design](bf-tree-persistence.md#superblock-version-3) records
 the encoding, the selection between the two copies, and the commit rule.
 In memory, `Superblock` holds only the configuration. The configuration
 fixes the admission rule for the file. `Tree::create` refuses a store whose
@@ -198,8 +195,8 @@ pub(super) struct LeafMap {
     write_seq: AtomicU64,
     /// Shared by every write-through; exclusive for the checkpoint's `W`.
     gate: RwLock<()>,
-    /// Replaced pages, each with its replacing sequence.
-    superseded: Mutex<Vec<(PageNumber, u64)>>,
+    /// Replaced pages, dirty `LeafTable` chunks, and snapshot pins.
+    superseded: Mutex<Superseded>,
     circular_buffer: CircularBuffer,
     classes: SizeClasses,
 }
@@ -256,10 +253,7 @@ under S through atomics.)
 - `discard(leaf)` gives up a fresh, never-reachable leaf. If the leaf has a
   page, `discard` writes a zero page over it, frees it, and resets the page
   number; then it marks the entry freed. A failed step leaves the entry
-  live with its page. A split that fails after `alloc` uses it. The zero
-  write keeps a stamped but unreachable page from appearing as an extra
-  leaf at the next `open`: `free` keeps bytes, and the next commit covers
-  the page's write sequence, so selection alone would keep it.
+  live with its page. A split that fails after `alloc` uses it.
 - `LeafEntry` holds `freed`, `block`, and `refs`
   ([plan 0013](../plans/0013-bf-tree-mini-tree.md)) and `version`
   ([plan 0014](../plans/0014-bf-tree-eviction.md)). `LeafWrite::take_mini`
@@ -287,8 +281,9 @@ for a leaf that has none yet and for a hole. `page_of(id)` returns it as
 `LeafEntry`, so the entry lock stays within 64 bytes, and only base-page
 I/O and `open` read it. A thread writes `pages[id]` only under the leaf's X
 lock (`alloc`, `write_through`, `discard`) and reads it under S or X.
-`write_through` swaps in a fresh page number on every write. `open` builds
-the table from the pages it selects
+`write_through` swaps in a fresh page number on every write and records the
+leaf's `LeafTable` chunk as dirty. `open` loads the table from the
+`LeafTable`
 ([persistence](bf-tree-persistence.md#the-leaf-to-page-table)).
 
 ### Scratch
@@ -348,10 +343,12 @@ fn write_through(&self, pages: &mut [(LeafId, &mut [u8])]) -> Result<u64, TreeEr
 ```
 
 `write_through` is the only function that writes a base page for a leaf.
-(`discard` and `open` also write, but only zero pages.) The caller must
+(`discard` also writes, but only a zero page.) The caller must
 hold the X lock of every leaf in `pages` (a debug assertion checks it) and
 must pass the reachable leaf first. It takes no tree-level lock, and it
-holds the write-through gate shared for the whole call. It draws one write
+holds the write-through gate shared for the whole call. A split takes the
+gate itself and calls `write_through_locked`, so that it can keep the gate
+until the separator is installed. It draws one write
 sequence for the call and returns it. The other pages are written before
 the first one. For each page it:
 
@@ -360,8 +357,8 @@ the first one. For each page it:
 2. allocates a fresh page number from the store and writes the page there
    (if the write fails, it frees that page and returns the error);
 3. swaps the fresh page number into the page table;
-4. records the replaced page number, if any, with the sequence in the
-   superseded list.
+4. records the replaced page number, if any, and the leaf's `LeafTable` chunk,
+   both with the sequence.
 
 A committed page is therefore never overwritten. A replaced page is freed
 only after a commit covers the replacing sequence. A split passes both
@@ -403,66 +400,17 @@ neither merges, syncs, nor commits.
 
 ### Open
 
-```mermaid
-flowchart TD
-    S["configuration and committed State from the superblock, validate"] --> V[read every page]
-    V --> Z{all zeros?}
-    Z -->|yes| F[free the page in the store]
-    Z -->|no| W{"write_seq above W?"}
-    W -->|yes| X["erase: zero, sync, free"]
-    W -->|no| C{checksum matches?}
-    C -->|no| SU["suspect: release, or CorruptPage"]
-    C -->|yes| L["Page::validate, leaf stamp, fences, limits"]
-    L --> P["keep the newest page per leaf, release older copies"]
-    P --> T{fences tile the key space?}
-    T -->|no| E[InconsistentLeaves]
-    T -->|yes| B[bulk-build inner levels from lower fences]
-    B --> R["set root, map each leaf to its page, IDs without a page are holes"]
-```
+`open` loads the two node tables and every inner node that the committed
+`State` names, frees every other page except the live leaves, and reads no
+leaf page. The [persistence design](bf-tree-persistence.md#open-load-the-committed-image)
+records the steps and their checks. For the leaves this means:
 
-1. The configuration comes from the superblock (`open`) or from the caller
-   (`open_with`, whose layout settings must equal the superblock's). It must
-   pass `TreeConfig::validate`. The committed `State` gives the applied
-   watermark `N` and the write watermark `W`.
-2. Every page is read once, and `open` selects the committed image. An
-   all-zero page is free: a page allocated but never written, or erased.
-   `open` returns it to the store's free list, so the next allocation
-   reuses it. A page whose header claims a write sequence above `W` was
-   written after the last commit: `open` erases it (zeroes it and syncs)
-   and then frees it. A page that fails its checksum is classified as torn
-   (released) or damaged (`CorruptPage { page_number, reason }`). Every
-   other page must pass `Page::validate` (else `CorruptPage`), name a
-   leaf below a plausibility bound, carry fences, and keep every fence,
-   key, and value within the configured limits (else
-   `InconsistentLeaves(reason)`). Of the pages of one leaf, the one with
-   the highest write sequence is kept and the others are released. The
-   [persistence design](bf-tree-persistence.md#open-select-the-committed-image)
-   records each step, its order, the selection table, and why erasure is
-   needed.
-3. Leaves are sorted by lower fence. There must be exactly one unbounded lower
-   fence, exactly one unbounded upper fence, and `upper(i) == lower(i + 1)` for
-   every adjacent pair. Any gap or overlap is `InconsistentLeaves`.
-4. Inner levels are bulk-built from the sorted list. The separators are the
-   lower fences of leaves `1..n`. Each level is filled left to right by entry
-   size, exactly as `InnerNode::try_insert` would accept separators until
-   `NodeFull`; the first child of every later node has its separator promoted
-   to the level above. A trailing node that would get one child and no
-   separator borrows the last entry of its left neighbour instead; under the
-   admission rule a full node holds at least two separators, so the neighbour
-   keeps at least one. A single leaf is its own root.
-5. The `LeafMap` gets one entry per leaf ID up to the largest stamped leaf,
-   with the page number from the stamps, and an empty circular buffer. IDs
-   that no page names are holes. No leaf has a mini-page, and no page is
-   loaded until an operation needs it.
-6. The write-sequence counter continues above every sequence in the file,
-   and the applied watermark and the operation counter restart at `N`.
-
-Open is `O(pages)` in I/O and memory and is the complete recovery path:
-inner nodes are derived and nothing else is persisted. Bulk-built levels are
-packed, so a reopened tree can be shorter than the incrementally built tree
-that wrote it; the next inserts into full nodes simply split them. Upstream
-instead checkpoints inner-node images; checkpointing can add that for fast
-open on very large trees, keeping this rebuild as the repair path.
+- The `LeafMap` gets one entry per `LeafTable` slot, with its page number and
+  an empty circular buffer. An empty slot is a hole.
+- `load_base` checks a leaf page on every read, so damage surfaces when the
+  leaf is first used. `Tree::verify_leaves` checks all of them on demand.
+- The tree reopens with the shape it was committed with. Inner nodes are
+  loaded as they were and not rebuilt.
 
 ## Durability and consistency without a log
 
@@ -477,8 +425,8 @@ its commit changes what a reopen selects
 
 - **Only committed writes survive a reopen.** Dropping the tree or calling
   `into_store` loses every write after the last commit. Buffered records
-  are lost in memory, and pages written through after the commit are
-  erased by the next `open`, synced or not. Both return the blocks to the
+  are lost in memory, and pages written through after the commit are freed
+  by the next `open`, synced or not. Both return the blocks to the
   circular buffer, so its slab is freed normally. Call `checkpoint` first.
 - **`checkpoint` commits atomically.** It merges every buffered mini-page
   and writes back every dirty full page, one leaf at a time, then syncs and
@@ -487,12 +435,12 @@ its commit changes what a reopen selects
   Writers may run during the checkpoint; the commit may also contain some
   of their writes.
 - **Crashes return to the last commit.** A crash at any point, including
-  in the middle of a split, a checkpoint pass, a commit, or an erase on
-  open, reopens at the last durable commit. Each split writes both halves
-  with one write sequence, so a commit covers both or neither. A torn page
-  written after the commit is erased; a page that fails its checksum and
-  claims to be committed is `CorruptPage`
-  ([persistence](bf-tree-persistence.md#suspect-pages)).
+  in the middle of a split, a checkpoint pass, a commit, or an open, reopens
+  at the last durable commit. A split holds the gate until its separator is
+  installed, so a commit covers all of it or none. A page written after the
+  commit is freed unread, torn or not. A damaged committed leaf is
+  `CorruptLeaf` when it is read
+  ([persistence](bf-tree-persistence.md#open-load-the-committed-image)).
 
 Within a running process, a split that fails at any point after `alloc`
 discards the fresh right leaf, and `discard` zeroes and frees its page if
@@ -599,7 +547,6 @@ a page-cache hit.
 | --- | --- |
 | put (in memory) | ~2.1 M ops/s |
 | flush of every leaf | ~35 ms |
-| open (read, validate, tile, rebuild) | ~35 ms |
 | get, cold (loads each leaf once from cache) | ~2.3 M ops/s |
 | get, warm | ~2.5 M ops/s |
 | scan, warm | ~120 M records/s |
@@ -621,7 +568,6 @@ first touches miss the page cache; the percentiles show it.
 | --- | --- |
 | bulk write 96 GiB (25.2 M leaves, 75.5 M records) | ~19 s, ~5 GiB/s |
 | `FileStore::open` | ~0.4 ms |
-| `Tree::open` (read, validate, tile, rebuild; height 5, 123 k inner nodes) | ~21 s, ~4.6 GiB/s |
 | get, first touch | ~14 k ops/s; p50 85 µs, p99 123 µs, max 1.6 ms |
 | get, same keys warm | ~780 k ops/s; p50 1.2 µs |
 | scan 100 records (~34 adjacent leaves, first touch) | ~2.6 k scans/s; p50 415 µs, about 12 µs per leaf with readahead |
@@ -655,4 +601,4 @@ the current design keeps no base page resident.
   revision `f442e6172bf7e5483ff320d8e3ac16a70e31bbd6`: `src/storage.rs`
   (`PageTable`, `PageLocation`), `src/utils/mapping_table.rs`, `src/fs/mod.rs`
   (`VfsImpl`, which allocates offsets where peppydb uses fixed placement), and
-  `src/snapshot.rs` (checkpointed inner images, which peppydb defers).
+  `src/snapshot.rs` (checkpointed inner images).

@@ -44,9 +44,9 @@ flowchart TD
   4 KiB image of the node; a writer publishes a new image instead of
   changing the old one. Frames are never freed, so an ID is never reused.
   `Inner` (`lib/bf-tree/src/inner.rs`) holds the frames, the root word,
-  and the `root_grow` mutex. Inner nodes are derived, in-memory data:
-  nothing persists them, and `Tree::open` rebuilds them from leaf fences,
-  allocating complete frames. The
+  and the `root_grow` mutex. Inner nodes stay in memory; checkpoints persist
+  the ones that changed, and `Tree::open` loads them all
+  ([persistence](bf-tree-persistence.md#node-tables-and-inner-nodes)). The
   [concurrency design](bf-tree-concurrency.md#frames) records the frame
   protocol ([plan 0016](../plans/0016-bf-tree-concurrency.md)).
 - Leaves live in a `PageStore` behind the `LeafMap`, described in

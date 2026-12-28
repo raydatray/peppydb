@@ -7,7 +7,7 @@
 //! and loses, lands, or tears each later write at 64-byte sectors. The store
 //! can also fail a commit before or after its superblock copy lands, and it
 //! can fail every call after the `k`-th, like a process that dies in the
-//! middle of an operation (a pass, a split, an erase on open).
+//! middle of an operation (a pass, a split, a page free on open).
 
 use std::collections::BTreeMap;
 
@@ -96,7 +96,7 @@ fn contents(tree: &Tree) -> BTreeMap<Vec<u8>, Vec<u8>> {
 }
 
 /// Open the crashed disk, possibly dying during the open itself (for
-/// example while it erases late pages); a death means another crash.
+/// example while it frees late pages); a death means another crash.
 pub(super) fn recover(store: FaultStore, config: TreeConfig, rng: &mut Rng) -> (Tree, FaultStore) {
     let mut store = store;
     loop {

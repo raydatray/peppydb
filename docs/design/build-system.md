@@ -62,7 +62,8 @@ flowchart BT
     page[bf-tree-page]
     inner[bf-tree-inner-node] --> nid & page
     store[bf-tree-store] --> nid & page
-    tree["bf-tree (entry crate)"] --> inner & store & nid & page
+    nt[bf-tree-node-table] --> store
+    tree["bf-tree (entry crate)"] --> inner & store & nt & nid & page
 ```
 
 - **Why small crates.** A crate is Buck2's unit of compilation, caching, and

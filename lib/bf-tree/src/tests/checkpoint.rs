@@ -247,7 +247,7 @@ fn accept_writes_keeps_writes_after_a_failure() {
     assert_eq!(tree.checkpoint(), Err(TreeError::CheckpointFailed));
 }
 
-/// Plan 0018's erase argument: a page written after a checkpoint must not
+/// A page written after a checkpoint must not
 /// come back after a later commit covers its sequence.
 #[test]
 fn an_uncommitted_page_does_not_return_after_a_later_commit() {
@@ -370,7 +370,7 @@ fn a_failed_page_write_fails_later_checkpoints() {
     assert_eq!(tree.checkpoint(), Err(TreeError::CheckpointFailed));
     assert_eq!(tree.put(&key(3), b"x"), Err(TreeError::StoreFailed));
     assert_eq!(tree.committed(), before);
-    // The landed page is above the committed watermark, so open erases it.
+    // The landed page is not in the committed tables, so open frees it.
     let tree = Tree::open(tree.into_store()).unwrap();
     assert_eq!(tree.get(&key(2)), Ok(None));
     assert_eq!(tree.get(&key(1)), Ok(Some(b"v".to_vec())));

@@ -4,12 +4,11 @@ This document records how a tree's leaves are kept durable in a page store.
 It covers the file layout, the checksummed superblock and its committed
 state, page numbers and how they differ from leaf IDs, the identity stamp,
 write sequence, and checksum in every stored page, shadow paging, the
-checkpoint protocol, and how `Tree::open` selects the committed image after
+checkpoint protocol, and how `Tree::open` loads the committed image after
 a crash. It then covers how a log sequences writes: the `Log` contract,
 `Tree::apply` and the logged writes, the one sequence space, the
 checkpoint's pre-commit hook, and snapshots of the committed image. It
-covers the file store's I/O modes (direct I/O) and batched reads at open,
-with their measurements. It also
+covers the file store's I/O modes (direct I/O), with measurements. It also
 records what is guaranteed today, with the test that backs each guarantee,
 and what is not guaranteed yet.
 
@@ -18,8 +17,8 @@ and what is not guaranteed yet.
 checkpoints, and recovery on that format without changing its layout.
 [Plan 0019](../plans/0019-bf-tree-apply.md) added sequenced writes, the
 pre-commit hook, and snapshots, again without changing the layout.
-[Plan 0023](../plans/0023-bf-tree-io-perf.md) added direct I/O and batched
-reads at open, also without changing the layout. The tree
+[Plan 0023](../plans/0023-bf-tree-io-perf.md) added direct I/O, also without
+changing the layout. The tree
 stays log-agnostic: it persists no log, and it defines the contract that any
 log meets.
 Related documents:
@@ -38,7 +37,8 @@ header; `lib.rs`: stamp, sequence, and checksum accessors), and
 `Tree::checkpoint`, `checkpoint_with`, the commit step, and `TreeError`;
 `write.rs`: the sequence closure; `apply.rs`: `Op`, `Entry`, `Log`,
 `LogError`, `CommitPoint`, `apply`, the logged writes, and the sequencing
-latch; `snapshot.rs`: `write_snapshot`; `open.rs`: selection and erasure).
+latch; `snapshot.rs`: `write_snapshot`; `open.rs`: `open` and `verify_leaves`), and
+`lib/bf-tree-node-table/src/lib.rs` (`NodeTable`).
 
 ## Terms
 
@@ -79,16 +79,16 @@ latch; `snapshot.rs`: `write_snapshot`; `open.rs`: selection and erasure).
   sequence at or below `N` is in the committed image.
 - **Write watermark `W`:** `State::write_seq`. Every write-through with a
   sequence at or below `W` finished, and was synced, before the commit.
-- **Committed image:** for each leaf, its stored page with the highest
-  write sequence at or below `W`.
-- **Superseded page:** a stored page that a later write-through of the
-  same leaf replaced.
-- **Erase:** write a zero page over a page number, so that no later scan
-  reads its old contents as a page.
-- **Suspect page:** a page that fails its checksum and whose header claims
-  a write sequence at or below `W`.
-- **Hole:** a leaf ID that names no leaf: it was allocated, but no selected
-  page carries its stamp.
+- **Node table:** a persisted map from node ID to page number, a radix tree
+  of table pages. A store has two: the `LeafTable` and the `InnerTable`.
+- **Chunk:** a bottom-level page of a node table.
+- **Cut:** the state that a checkpoint copies while it holds the gate
+  exclusively.
+- **Committed image:** every page that the committed `State` reaches: both
+  node tables, and the leaf and inner-node pages that they name.
+- **Superseded page:** a stored page that a later write replaced: a leaf page
+  by a write-through, and an inner-node or table page by a checkpoint.
+- **Hole:** a leaf ID that names no leaf: its `LeafTable` slot is empty.
 
 ## On-disk layout
 
@@ -116,54 +116,89 @@ flowchart LR
 - A valid file length is `8192 + n * page_size` for some `n >= 0`.
   `FileStore::open` returns `TruncatedFile` for a shorter file or a ragged
   tail.
-- There is no catalogue. The file length gives the page count, and the page
-  number gives the offset.
+- The file length gives the page count, and the page number gives the
+  offset. The superblock names the node-table roots, and the tables name
+  every other live page.
 - A new page is all zeros. A freed page keeps its old bytes (see
   [The `PageStore` contract](#the-pagestore-contract)).
 
 `MemStore` has the same logical model (configuration, state, pages
 addressed by page number) without byte offsets or superblock copies.
 
-## Superblock version 2
+## Superblock version 3
 
 ### Fields
 
-Each copy encodes 56 bytes, little-endian, then zero padding to 4096 bytes:
+Each copy encodes 80 bytes, little-endian, then zero padding to 4096 bytes:
 
 | Bytes | Field | Meaning |
 | --- | --- | --- |
 | `0..8` | `magic` | `PEPPYBF\0` |
-| `8..12` | `version` | `2` |
+| `8..12` | `version` | `3` |
 | `12..16` | `page_size` | Page length and leaf page capacity |
-| `16..20` | `inner_capacity` | Inner-node capacity |
+| `16..20` | `inner_capacity` | Inner-node capacity (`<= page_size`) |
 | `20..24` | `max_key_len` | Admission limit for keys |
 | `24..28` | `max_value_len` | Admission limit for values |
 | `28..36` | `checkpoint_id` | Committed checkpoint number; `0` for a new store, `1` after `Tree::create` |
 | `36..44` | `applied_seq` | The applied watermark `N` |
 | `44..52` | `write_seq` | The write watermark `W` |
-| `52..56` | `crc` | CRC32C of bytes `0..52` |
+| `52..60` | `root` | Packed `ChildRef` of the tree root |
+| `60..68` | `inner_table_root` | Root `PageNumber` of `InnerTable` (`u64::MAX` = none) |
+| `68..76` | `leaf_table_root` | Root `PageNumber` of `LeafTable` (`u64::MAX` = none) |
+| `76..80` | `crc` | CRC32C of bytes `0..76` |
 
-In memory the copy is two values. `Superblock` holds only the
-configuration (`page_size`, `inner_capacity`, `max_key_len`,
-`max_value_len`), as in plan 0008, and `State` holds `checkpoint_id`,
-`applied_seq`, and `write_seq`. The store keeps them side by side. The
-[leaf storage design](bf-tree-leaf-store.md#the-superblock) records how the
-configuration fixes the admission rule and which tree settings it omits.
+In memory the copy is two values. `Superblock` holds the configuration
+(`page_size`, `inner_capacity`, `max_key_len`, `max_value_len`), and `State`
+holds `checkpoint_id`, `applied_seq`, `write_seq`, `root`, `inner_table_root`,
+and `leaf_table_root`.
+
+### Node tables and inner nodes
+
+The superblock reaches every live page through two **node tables**. Nodes
+name each other by ID, so a node that moves to a new page changes one table
+slot and not its parent.
+
+```mermaid
+flowchart TD
+    SB["superblock: root ID, table roots"] --> LT["LeafTable: LeafId to page number"]
+    SB --> IT["InnerTable: InnerId to page number"]
+    LT --> LP["leaf pages"]
+    IT --> IP["inner-node pages"]
+```
+
+Both tables are a `NodeTable` (`bf-tree-node-table`), a radix tree over dense
+IDs. Level 0 holds **chunks** of page numbers. Each higher level holds
+directories of the level below, up to one root page.
+
+| Bytes | Field | Meaning |
+| --- | --- | --- |
+| `0..4` | `magic` | `PTCK` for a chunk, `PTDR` for a directory |
+| `4..8` | `level` | `0` for a chunk |
+| `8..12` | `slot_count` | Slots in use |
+| `12..20` | `total_entries` | IDs in the table, on the root page only; `0` below it |
+| `20..24` | `crc` | CRC32C of the page with bytes `20..24` taken as zero |
+| `24..` | slots | `U64` page numbers; `u64::MAX` is a hole |
+
+A page holds `(page_size - 24) / 8` slots: 509 at 4096 bytes. One level
+covers 509 IDs, two cover 259,081, and three cover about 132 million.
+
+An inner-node page holds the node's bytes with `inner_id` and `crc` sealed in
+its [header](bf-tree-inner-nodes.md#header-24-bytes). Inner nodes also stay in
+memory; the pages are read only at open and by snapshots.
 
 ### Codec
 
-- `Superblock::encode(&self, state, block)` validates the configuration,
-  zero-fills `block`, and writes the 56 encoded bytes with their CRC. The
-  block must hold at least 56 bytes. The stores always pass a full
-  4096-byte copy, so direct I/O needs no special case.
-- `Superblock::decode(block)` checks, in this order: the block holds 56
+- `Superblock::encode(&self, state, block)` validates the configuration
+  (including `inner_capacity <= page_size`), zero-fills `block`, and writes the
+  80 encoded bytes with their CRC. The block must hold at least 80 bytes. The
+  stores always pass a full 4096-byte copy, so direct I/O needs no special case.
+- `Superblock::decode(block)` checks, in this order: the block holds 80
   bytes ("too short"), the magic ("bad magic"), the version ("unsupported
   version"), the CRC ("checksum mismatch"), and the configuration
-  (`Superblock::validate`: the page size is a legal page capacity). Each
-  failure is `StoreError::InvalidSuperblock(reason)`. A version-1 copy is
-  rejected; no version-1 data was deployed.
-- The CRC covers bytes `0..52`, every encoded field. The padding after
-  byte 56 is not covered and is not checked on decode.
+  (`Superblock::validate`). Each failure is
+  `StoreError::InvalidSuperblock(reason)`.
+- The CRC covers bytes `0..76`, every encoded field. The padding after
+  byte 80 is not covered and is not checked on decode.
 
 ### Dual copies and selection
 
@@ -239,12 +274,12 @@ impl PageNumber {
   `bf-tree-node-id` and never sees a leaf ID.
 - The tree maps each leaf ID to a page number in the
   [leaf-to-page table](#the-leaf-to-page-table). Each stored page names its
-  leaf in its header, so `open` can rebuild the table from the pages alone.
+  leaf in its header, so a load detects a page that belongs to another leaf.
 - Every write-through moves the leaf to a fresh page number
   ([Shadow paging](#shadow-paging)). Between checkpoints, a leaf can
   therefore have several stored pages; the table names the newest one.
   Leaf IDs and page numbers are allocated independently, and leaf IDs can
-  exceed the page count (see [Open](#open-select-the-committed-image)).
+  exceed the page count (see [Open](#open-load-the-committed-image)).
 
 ## The `PageStore` contract
 
@@ -277,18 +312,17 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
 - `free` marks a page for reuse and does not change its bytes. A read of a
   freed page returns its old bytes. A write to a freed page and a second
   `free` are `FreedPage(page_number)`. Plan 0008's rule that a freed page
-  is all zeros ended with plan 0017: open selects pages by their header,
-  not by allocation state, so zeroing would cost one write per freed page.
-  A consequence is that a freed page can hold an older copy of a leaf; the
-  selection rule and the erase rule account for it.
+  is all zeros ended with plan 0017, because zeroing costs one write per
+  freed page. A freed page can therefore hold an older copy of a leaf. No
+  node table names it, so `open` never reads it.
 - `page_count` counts every page number ever allocated, live or freed.
   Freeing does not shrink it, and the file never shrinks.
 - A page number at or beyond `page_count` is `UnknownPage(page_number)`. A
   buffer whose length is not the page size is `BufferLength`.
 - `FileStore` does not persist its free list. A reopened `FileStore` treats
-  every page as live. `Tree::open`, which reads every page, frees the
-  all-zero, superseded, and erased ones; a `FreedPage` reply from a backend
-  that already knows is accepted.
+  every page as live. `Tree::open` frees every page that the committed image
+  does not reach; a `FreedPage` reply from a backend that already knows is
+  accepted.
 - `state` and `commit` are described in [Commit](#commit).
 - `read_run(first, buf)` reads `buf.len() / page_size` consecutive pages.
   `buf.len()` must be a multiple of the page size (`BufferLength`
@@ -300,11 +334,10 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
   records the threading rules: every method takes `&self`, and the caller
   serializes accesses to one page.
 
-The tree calls `alloc` only in `write_through`. It calls `free` in four
-places: `write_through` (a fresh page whose write failed), the checkpoint's
-free step (superseded pages that a commit covers), `LeafMap::discard` (a
-failed split's right half), and `Tree::open` (zero, superseded, suspect,
-and erased pages).
+The tree calls `alloc` in `write_through` and in the checkpoint (inner-node
+and table pages). It calls `free` in three places: the checkpoint's free step
+(superseded pages that a commit covers), `LeafMap::discard` (a failed split's
+right half), and `Tree::open` (every unreachable page).
 
 ## Direct I/O
 
@@ -374,18 +407,6 @@ impl FileStore {
   `PEPPYDB_BENCH_DIR` and report a skip, not a pass, when the platform or
   the file system refuses direct I/O.
 
-### Batched reads at open
-
-`Tree::open` and `Tree::write_snapshot` read every page through `select`
-([Open](#open-select-the-committed-image)). With `Io::Direct`, each read is
-a synchronous device round trip. `select` therefore reads runs of
-`OPEN_RUN_PAGES` (64) pages with `PageStore::read_run`: 256 KiB per call
-with 4096-byte pages (`lib/bf-tree/src/open.rs`). `FileStore::read_run`
-makes one positioned read per run; with `Io::Direct` the run goes through
-the bounce buffer. The scan's results do not depend on the run length:
-the tests compare runs of 1, 7, and 64 pages, including a page count that
-is not a multiple of the run.
-
 ### Measurements
 
 The numbers below are informational. Environment: *Docker on macOS
@@ -408,13 +429,13 @@ point:
 | Full checkpoint, 8258 leaves (ms) | 118 | 818 |
 | Checkpoint after 10% of leaves are dirtied, 100,768 keys (ms) | 7 | 31 |
 | File after both checkpoints (MiB) | 112.3 | 112.3 |
-| Open (ms, pages/s) | 91 (316,287) | 111 (259,797) |
 | Random `get`, 1 thread (M ops/s) | 0.74 | 0.03 |
 | Random `get`, 12 threads (M ops/s) | 5.23 | 0.11 |
 
 The second checkpoint did not grow the file. The likely reason is that its
 write-throughs reused pages that the first checkpoint freed; this was not
-checked separately. Open reads 64-page runs.
+checked separately. The table predates the persisted inner nodes and node
+tables, and open has not been measured since.
 
 `bench_eviction_io`: the same keys with a 4 MiB circular buffer, so most
 puts evict; replacing puts for 1 s; store file 284.4 MiB in both modes:
@@ -431,8 +452,7 @@ Interpretation:
 - In these runs the whole store file fits in the VM's page cache. `Cached`
   therefore serves base pages from RAM, and `Direct` reads the virtual disk
   on every circular-buffer miss and writes it on every write-through. Every
-  store-bound measurement is slower with `Direct`: from 1.2 times (open)
-  to about 48 times (random `get` on 12 threads).
+  store-bound measurement is slower with `Direct`, up to about 48 times (random `get` on 12 threads).
 - The runs do not test data larger than memory, which is the case that
   `Direct` exists for. There, `Cached` would also reach the device, and its
   second copy of each page would compete with the circular buffer for RAM.
@@ -446,9 +466,9 @@ measurements do not support `Direct` as a way to protect WAL fsync latency
 ## Base-page identity and the page checksum
 
 A page number does not identify a leaf, so a stored page must name its
-leaf. A stored page also carries a checksum, so that `load_base` and `open`
-detect damaged bytes instead of trusting them, and a write sequence, so
-that `open` can tell which copy of a leaf is committed.
+leaf. A stored page also carries a checksum, so that `load_base` and
+`verify_leaves` detect damaged bytes instead of trusting them, and the write
+sequence that stored it.
 
 ### Header fields
 
@@ -465,9 +485,8 @@ The header is 32 bytes. Bytes `8..32`:
   stamps `leaf`, stamps `write_seq`, and writes `crc` in one call, returning
   `PageError::LeafIdTooLarge` if `leaf.raw() >= u32::MAX`.
 - An all-zero header reads as `leaf() == Some(LeafId(0))`, not `None`,
-  because the sentinel is `u32::MAX`. `open` therefore tests for an all-zero
-  page before it reads any header field, and it detects "header did not
-  land" by `write_seq == 0`, not by the leaf stamp.
+  because the sentinel is `u32::MAX`. An all-zero page still fails its
+  checksum, so no load accepts it as leaf 0.
 - The checksum covers every byte of the page: the header, including
   `write_seq` and `leaf`, the slot directory, the payloads, and the free
   gap. `bf_tree_page::verify_stored_checksum(&[u8])` works on raw bytes that
@@ -475,8 +494,8 @@ The header is 32 bytes. Bytes `8..32`:
   over the slice length, never over a `capacity` read from a possibly
   damaged header.
 - `bf_tree_page::raw_header_stamps(&[u8])` returns `(write_seq, leaf)` from
-  the raw header of bytes that may be damaged, without any check. `open`
-  uses it before the checksum check.
+  the raw header of bytes that may be damaged, without any check. Only tests
+  use it.
 
 ### Who stamps and seals
 
@@ -534,8 +553,6 @@ or admission calculation changed, and the header size still matches
 upstream. The cost is a limit of 2^32 - 1 leaf IDs per tree (see
 [Leaf ID allocation](#leaf-id-allocation)). No inactive header field
 remains: later per-page metadata needs a larger header or a page trailer.
-For this reason recovery has no open generation in the page header; see
-[The erase rule](#the-erase-rule).
 
 ## The leaf-to-page table
 
@@ -551,9 +568,9 @@ pub(super) struct LeafMap {
     write_seq: AtomicU64,
     /// Shared by every write-through; exclusive for the watermark read.
     gate: RwLock<()>,
-    /// Pages that a later write replaced, with the replacing sequence, and
-    /// the count of snapshot pins (plan 0019).
-    superseded: Mutex<Superseded>, // { pages: Vec<(PageNumber, u64)>, pins: usize }
+    /// Pages that a later write replaced, the dirty `LeafTable` chunks,
+    /// and the count of snapshot pins.
+    superseded: Mutex<Superseded>,
     // circular_buffer and classes
 }
 ```
@@ -569,8 +586,8 @@ pub(super) struct LeafMap {
   `alloc` sets `NO_PAGE`, `write_through` swaps in the fresh page number on
   every write, and `discard` resets it to `NO_PAGE`. Readers load it under
   the shared (S) or X lock.
-- `open` builds the table from the selected pages and passes it to
-  `LeafMap::new` as one `Option<PageNumber>` per leaf ID.
+- `open` loads the table from the `LeafTable` and passes it to `LeafMap` as
+  one `Option<PageNumber>` per leaf ID.
 
 ## Leaf ID allocation
 
@@ -581,18 +598,17 @@ pub(super) struct LeafMap {
 - Leaf IDs are append-only within a process. `alloc` never reuses a hole.
   The checkpoint pass depends on this rule
   ([Why `N` is complete](#why-n-is-complete)). After `open`, the counter
-  starts at the largest selected leaf plus one, so IDs of trailing holes,
-  which no selected page names, can be allocated again after a reopen.
+  starts at the length of the committed `LeafTable`.
 - The counter's `fetch_update` refuses to pass `MAX_LEAVES = u32::MAX`. The
   largest leaf ID is therefore `u32::MAX - 1`, which fits the stamp next to
   the `NO_LEAF` sentinel, and a tree has at most 2^32 - 1 leaf IDs,
   including holes (16 TiB of 4 KiB leaves). At the limit `alloc` returns
   `TreeError::TooManyLeaves` before any table grows. `LeafId` stays a `u64`
   in memory; no ID is truncated.
-- A hole arises in three ways: a split fails after `alloc` but before its
-  right half is written; a split fails after the right half is written, so
-  `discard` zeroes and frees that page; or `open` selects no page for an ID
-  below the largest selected leaf. A hole's entry is `freed` and its page
+- A hole arises in two ways: a split fails after `alloc` but before its
+  right half is written, or it fails after that write, so `discard` zeroes
+  and frees the page. The `LeafTable` keeps a hole as an empty slot. A hole's
+  entry is `freed` and its page
   is `NO_PAGE`. `read` and `write` return `UnknownLeaf` for it, and no
   separator names it.
 
@@ -660,10 +676,8 @@ pub(super) fn write_through(&self, pages: &mut [(LeafId, &mut [u8])]) -> Result<
   grows, and the file never shrinks.
 
 `LeafMap::discard` gives up a fresh, never-reachable split half. If the
-half was written, `discard` writes a zero page over it and then frees it.
-The zeroing is still needed with shadow paging: the discarded page carries
-a sequence that the next commit covers, and without the zero write the
-next `open` would select it as an extra leaf that overlaps its neighbour.
+half was written, `discard` writes a zero page over it, frees it, and empties the
+leaf's page number.
 
 ## Sequences and watermarks
 
@@ -760,11 +774,13 @@ sequenceDiagram
         K->>T: release the split's right half, then the leaf
     end
     K->>G: acquire exclusive
-    K->>G: W = write_seq, A = last_seq
+    K->>G: copy the cut: W, A, root, dirty chunks, dirty frames
     K->>G: release
+    K->>S: write the dirty inner nodes and table pages to fresh pages
     K->>S: sync
     K->>K: call before_commit with N and the larger of A and N
-    K->>S: commit State with id + 1, N, W
+    K->>S: commit State with id + 1, N, W, and the new roots
+    K->>K: clear the committed dirty entries
     K->>T: take superseded entries with sequence at or below W, unless pinned
     K->>S: free those pages
 ```
@@ -783,13 +799,16 @@ The code is `Tree::checkpoint_with` and `Tree::commit_written` in
    before the leaf's guard. A leaf with a full page writes it back if it
    is dirty. Other leaves need nothing. The pass holds one leaf lock at a
    time, plus a split's fresh right half.
-5. **`commit_written(N, hook)`.** Read `W` and the captured sequence `A`
-   (`last_seq`) with the gate held exclusively
-   (`LeafMap::write_watermark_with`). Sync the store. Call the hook with
+5. **`commit_written`.** Copy [the cut](#the-cut) with the gate held
+   exclusively (`LeafMap::write_watermark_with`). Release the gate, and write
+   the dirty inner nodes and the changed table pages to fresh pages. Sync the
+   store. Call the hook with
    `CommitPoint { applied_seq: N, captured_seq: max(A, N) }`; a hook error
    returns `TreeError::Log` here
    ([The pre-commit hook](#the-pre-commit-hook)). Commit
-   `State { checkpoint_id: current + 1, applied_seq: N, write_seq: W }`.
+   `State { checkpoint_id: current + 1, applied_seq: N, write_seq: W, .. }`
+   with the root and the new table roots. Then clear the dirty entries that
+   the commit covers.
 6. Drain the superseded entries whose sequence is at or below `W`
    (`take_superseded_through`) under the `superseded` mutex, release the
    mutex, and free those pages. While a snapshot holds a free pin, the
@@ -800,6 +819,37 @@ The code is `Tree::checkpoint_with` and `Tree::commit_written` in
 A checkpoint always commits, even when nothing changed. Each call therefore
 yields a distinct `checkpoint_id`, and the caller's policy decides when to
 call.
+
+### The cut
+
+The cut is what makes the committed image one consistent tree. A split holds
+the gate shared across both its leaf writes and its `Inner::install`, so the
+cut holds all of a split or none of it.
+
+The cut copies only what changed. Two maps record the changes as they
+happen, so the checkpoint scans neither the frames nor the `LeafTable` while
+it holds the gate:
+
+| Map | From | To | Recorded by |
+| --- | --- | --- | --- |
+| `Frames.dirty` | `InnerId` | version last published | `Frames::alloc`, and the drop of a `FrameWrite` with a draft |
+| `Superseded.dirty_chunks` | `LeafTable` chunk | latest write sequence | `write_through` |
+
+- **The cut leaves the entries in place.** After the commit, an entry is
+  removed only if its version or sequence is one that the commit covers. A
+  split or a leaf write between the cut and the commit therefore stays dirty
+  for the next checkpoint, and a failed checkpoint has nothing to restore.
+- **Each map has a mutex**, because writers hold the gate shared and the
+  removal runs with no gate at all. The compare and the removal are one step.
+- **They are B-trees, not hash maps.** Iterating a hash map costs its
+  capacity, so one bulk load would slow every later cut.
+
+A checkpoint without splits writes no inner node. Finding the buffered
+leaves is not proportional to the changes: the pass in step 4 visits every
+leaf ID, with no gate held.
+
+`lib/bf-tree/spec/Checkpoint.tla` model-checks the cut, commits, aborted
+checkpoints, pins, reclamation, and crashes.
 
 ### Why `N` is complete
 
@@ -843,27 +893,25 @@ superseded pages. The exclusive acquisition waits for every write-through
 in flight. Therefore every write-through with a sequence at or below `W`
 has finished its writes before the `sync`, and its superseded entries are
 in the list before the free step. Write-throughs that start after the gate
-is released draw sequences above `W`, and `open` ignores and erases their
-pages. The gate blocks only write-throughs, and only for one counter load.
-Buffered writes never take it.
+is released draw sequences above `W`; the commit does not reach their
+pages. The gate blocks only write-throughs and split installs, while the
+checkpoint copies its [cut](#the-cut). Buffered writes never take it.
 
 ### Why freeing is safe
 
-An entry `(old, s)` with `s <= W` means that a page of the same leaf with
-sequence `s` was written and synced before the commit. That page, or a
-later page of the leaf at or below `W`, outranks `old`, so the committed
-image does not reference `old`. The free step runs after `commit` returns.
-A crash before it only leaves extra pages, which `open` releases as
-superseded.
+An entry `(old, s)` with `s <= W` means that the write that replaced `old`
+finished before the cut, so the cut names the replacement, or a later page.
+The committed image therefore does not reach `old`. The inner-node and table
+pages that a checkpoint replaces are recorded under its own `W`, after the
+commit. The free step runs after `commit` returns. A crash before it only
+leaves unreachable pages, which `open` frees.
 
 An entry with `s > W` stays in the list. Its `old` page may be the page
-that this commit selects for its leaf, even if no earlier commit selected
-it.
+that this commit names for its leaf.
 
 If a free fails after the commit, `checkpoint` returns the store error,
 although the commit is durable. The drained entries that were not freed
-are not retried in this process; the next `open` releases those pages as
-superseded. A free error does not set the store-failed flag.
+are not retried in this process; the next `open` frees those pages. A free error does not set the store-failed flag.
 
 ### Concurrency
 
@@ -872,7 +920,8 @@ superseded. A free error does not set the store-failed flag.
   from a scan visitor would wait for the leaf that its own caller holds.
 - The checkpoint takes the gate exclusively while it holds only the
   checkpointing mutex: no leaf lock and no frame lock. The exclusive hold
-  covers two atomic loads (`W` and `A`).
+  covers the copy of the cut, whose cost follows the changed chunks and
+  nodes.
 - The pre-commit hook runs under the checkpointing mutex alone. Writers
   keep running while it waits for the log.
 - The [concurrency design](bf-tree-concurrency.md#lock-order) gives the
@@ -882,11 +931,10 @@ superseded. A free error does not set the store-failed flag.
 
 A failed page write counts as a store failure too. The device may report
 the error and still land the bytes, under a sequence that the next commit
-would cover; a later `open` could then select a page that no committed
-state intended, such as an unreachable split half. So `write_through`
-records the failure, `Tree::store_failed` reports it, and no later commit
-happens in the process. On reopen the page is above the committed
-watermark and is erased (`a_failed_page_write_fails_later_checkpoints`).
+would cover. So `write_through` records the failure, `Tree::store_failed`
+reports it, and no later commit happens in the process. The committed image
+does not reach the page, so a reopen frees it
+(`a_failed_page_write_fails_later_checkpoints`).
 
 After a failed `sync` or `commit`, the operating system may have dropped
 dirty pages, and a later sync can report success without them. So a later
@@ -932,206 +980,50 @@ that evicted, as before.
 
 `Tree::create` and `Tree::in_memory` call `with_store`. It allocates the
 first leaf, initializes an unbounded page, and writes it through, which
-draws write sequence 1. It then calls `commit_written(0)`, which syncs and
-commits `State { checkpoint_id: 1, applied_seq: 0, write_seq: 1 }`. The
+draws write sequence 1. It then calls `commit_written`, which writes a
+one-page `LeafTable`, syncs, and commits checkpoint 1 with the leaf as the
+root. The
 tree is not yet shared, so the call does not take the checkpointing mutex.
 
 A store that is created and never checkpointed therefore reopens as an
 empty tree, not as a store with no committed page.
 
-## Open: select the committed image
+## Open: load the committed image
 
 `FileStore::open` selects the superblock copy. `Tree::open` takes the
-configuration from it (`Tree::open_with` requires a matching one) and reads
-the committed `State`: `N` and `W`. `select(store, config, W)` in
-`lib/bf-tree/src/open.rs` then reads pages `0..page_count()` once, in
-page-number order. `select` has no side effects: it returns the chosen
-page of each leaf and lists the zero, released, and erased pages, and
-`open` acts on the lists after the scan. `write_snapshot` shares `select`
-without changing the store ([Snapshots](#snapshots)). Plan 0018's `select`
-freed zero pages during the scan; plan 0019 moved those frees into `open`.
+configuration from it (`Tree::open_with` requires a matching one) and follows
+the committed `State`. It reads **no leaf page**.
 
 ```mermaid
 flowchart TD
-    A["State from the selected superblock copy: N, W"] --> B[read the next page]
-    B --> Z{all zeros?}
-    Z -->|yes| F0["zero list"]
-    Z -->|no| H["read the raw header: write_seq, leaf. max_seen = max of write_seq"]
-    H --> W1{"write_seq above W?"}
-    W1 -->|yes| X[erase list]
-    W1 -->|no| K{checksum matches?}
-    K -->|no| SU[suspect list]
-    K -->|yes| V{"validate, leaf, ID bound, fences, limits"}
-    V -->|fail| E1["CorruptPage or InconsistentLeaves"]
-    V -->|ok| D{"leaf already has a candidate?"}
-    D -->|no| C1[candidate]
-    D -->|"same write_seq"| E2["InconsistentLeaves: two pages name the same leaf"]
-    D -->|"other write_seq"| C2["keep the higher, release the lower"]
-    SU --> SR{"after the scan: write_seq 0, or the leaf has a candidate at or above the claim?"}
-    SR -->|yes| RL[release]
-    SR -->|no| E3["CorruptPage: checksum mismatch"]
-    X --> ER["write zeros to each, sync once"]
-    ER --> FR["free zero, released, and erased pages"]
-    F0 --> FR
-    C1 --> TL["tile, bulk-build inner levels, holes"]
-    C2 --> TL
-    TL --> RS["write_seq counter = max of max_seen and W. applied = last_seq = N"]
+    S["superblock: configuration and State"] --> T["load LeafTable and InnerTable"]
+    T --> I["read every inner node into a frame"]
+    I --> F["free every page that nothing above reached"]
+    F --> R["write_seq = W, applied = last_seq = N"]
 ```
 
-### Per-page steps
+| Step | Checks | Error |
+| --- | --- | --- |
+| Configuration | matches the caller's; `TreeConfig::validate` | `InvalidStore`, `InvalidConfig` |
+| Node tables | checksum, magic, level, slot counts, and no page read twice | `InvalidStore(reason)` |
+| Page references | below `page_count`, and no page named twice; no hole in the `InnerTable` | `InvalidStore(reason)` |
+| Root | exists in its table; a leaf root has no inner nodes | `InvalidStore(reason)` |
+| Inner nodes | checksum, `InnerNode::validate`, `inner_id` equals the table index, and every child exists | `CorruptPage { page_number, reason }` |
 
-For each page, in this order:
+- **Frames start clean.** A loaded frame has version 0 and no dirty entry.
+- **Everything unreachable is freed.** That covers pages written after the
+  commit, whether they landed whole, torn, or not at all, and superseded pages
+  that a crash kept from the free step. `open` does not read them, so their
+  contents do not matter.
+- **Leaves are checked when they are used.** [`load_base`](#load_base-checks)
+  verifies each leaf page that it reads. `Tree::verify_leaves` reads and fully
+  validates every live leaf, for a caller that wants to know at once.
+  `CorruptLeaf { id, reason }` names the leaf.
+- **Cost.** One read per table page and inner node, and memory for all inner
+  nodes and one page number per leaf.
 
-1. **All zeros.** The page was allocated and never written, or it was
-   erased or discarded. It goes on the zero list, and `open` frees it after
-   the scan, so the next allocation reuses it. This test comes first: an
-   all-zero page fails the checksum, and its header reads as leaf 0.
-2. **Raw header.** `open` reads `write_seq` and `leaf` from the raw header
-   with `raw_header_stamps`, before any check, and raises `max_seen` to
-   `write_seq`. A page that fails its checksum still contributes to
-   `max_seen` and to the erase decision.
-3. **Above `W`.** A page whose header claims `write_seq > W` was written
-   after the committed checkpoint. A crash can tear such a page, so its
-   checksum is not checked. It goes on the erase list.
-4. **Checksum.** A page that fails `verify_stored_checksum` goes on the
-   suspect list with its claimed `write_seq` and `leaf`. It is classified
-   after the scan ([Suspect pages](#suspect-pages)).
-5. **Structure** (`check_page`). The checksum passed, so a failure here
-   means that a bug wrote the page, not that a crash tore it:
-   - `Page::validate` fails: `CorruptPage { page_number, reason }` with the
-     validation reason.
-   - `leaf()` is `None`: `InconsistentLeaves("a stored page names no leaf")`.
-   - The leaf ID is at or above `max(4 * page_count, 65536)`:
-     `InconsistentLeaves("a stored page names an implausibly large leaf ID")`.
-     The check runs before any table grows, so a damaged stamp cannot make
-     `open` allocate a table of billions of entries.
-   - No fences, or a fence, key, or value beyond the configured limits:
-     `InconsistentLeaves`, as in plan 0008.
-6. **Newest per leaf.** The first page of a leaf becomes its candidate. A
-   later page of the same leaf with a higher `write_seq` replaces it, and
-   the older page goes on the release list; a page with a lower
-   `write_seq` goes on the release list directly. Two pages of one leaf
-   with the same `write_seq` are
-   `InconsistentLeaves("two stored pages name the same leaf")`: one
-   write-through writes one page per leaf, and the counter restart keeps
-   sequences unique, so a tie means damage or a bug.
-
-The scan returns early with the first error that steps 5 and 6 find.
-
-### After the scan
-
-1. **Suspects** are classified ([Suspect pages](#suspect-pages)). Each is
-   released or makes `open` fail with `CorruptPage`.
-2. **Erase.** If the erase list is not empty, `open` writes a zero page
-   into each listed page number and then syncs once.
-3. **Release.** `open` frees every zero, released, and erased page. A
-   `FreedPage` reply is accepted, because a `MemStore` that was reopened in
-   the same process still knows its free list.
-4. **Rebuild.** The candidates form the page table. The tiling check and
-   the bulk build of plan 0008 run unchanged
-   ([leaf storage](bf-tree-leaf-store.md#open)). An empty store is
-   `InconsistentLeaves("store holds no leaves")`. The leaf tables are sized
-   to the largest selected leaf plus one, and every ID without a page is a
-   hole.
-5. **Counters.** The write-sequence counter restarts at
-   `max(max_seen, W)`, so the next write-through draws a sequence above
-   every sequence in the file. `applied` and `last_seq` restart at `N`.
-
-| What a page number holds after a crash | `open` |
-| --- | --- |
-| all zeros | free: allocated and never written, or erased |
-| header `write_seq > W`, intact or failing its checksum | erase and release: written after the checkpoint |
-| intact page, `write_seq <= W`, newest for its leaf | **committed page** |
-| intact page, `write_seq <= W`, older than another page of its leaf | release: superseded |
-| intact page, `write_seq <= W`, same `write_seq` as another page of its leaf | `InconsistentLeaves` |
-| page failing its checksum whose header did not land (`write_seq` 0) | release |
-| page failing its checksum in a reused page number with an older page's header (its leaf has a candidate at or above the claim) | release: that leaf has a newer committed page |
-| page failing its checksum, header `write_seq <= W`, with no candidate of its leaf at or above the claim | `CorruptPage { page_number, reason: "checksum mismatch" }` |
-| intact page, `write_seq <= W`, that fails `Page::validate` | `CorruptPage` with the validation reason: a bug wrote it |
-| intact page, `write_seq <= W`, with no leaf, an implausible leaf ID, no fences, or out-of-limit records | `InconsistentLeaves` |
-
-Why the leaf-ID bound is not `page_count`: a discarded split half takes a
-leaf ID, its page is freed, and the next leaf reuses that page, so leaf IDs
-can run ahead of page numbers. Plan 0017's diff 7 hole fixture found this.
-The exact multiple has no correctness role.
-
-Open costs one CRC pass per page and one store read per run of 64 pages
-([Batched reads at open](#batched-reads-at-open)), plus one zero write per
-erased page and one sync if any page was erased. Memory is proportional to
-the page count. The erase cost is bounded by the write-throughs since the
-last checkpoint.
-
-### The erase rule
-
-`open` must erase every page above `W`, not only release it. Suppose that
-`open` only released such a page `P` (leaf `L`, sequence `s > W`). If no
-later write reuses `P`'s page number, the next commit has `W' >= s`. A
-second crash and open would then find `P` at or below `W'`. If `L` was not
-written since the first open, `P` would outrank `L`'s committed page and
-bring back state that the first recovery discarded. That state can include
-writes that a log never made durable, or one half of a split whose sibling
-was lost. `an_uncommitted_page_does_not_return_after_a_later_commit` tests
-this case.
-
-The erase is durable before the page is released, for a second reason. The
-suspect rule below assumes that a reused page number holds zeros or an
-older, superseded page of some leaf. A page above `W` that was released
-without a durable erase, then reused and torn by a later write, would leave
-a header that claims `s` for a leaf with no page at or above `s`. `open`
-would then report `CorruptPage` for a torn write.
-
-The write-sequence counter restarts above `max_seen`, not only above `W`.
-Every sequence in the file then stays unique, and the argument does not
-depend on every erase having landed: a crash during open before the sync
-leaves pages that still claim more than `W`, and the next open erases them
-again. An open generation, stored in the superblock and in each page, would
-also fence these pages. It needs a header field, and none is free.
-
-### Suspect pages
-
-A page that fails its checksum is torn or damaged. Whether its leaf has a
-newer page is known only after every page is read, so `open` collects such
-pages during the scan and classifies them at the end. The classification
-uses the raw header, because the header lands atomically (see
-[Header atomicity](#header-atomicity)):
-
-- A page whose header claims `write_seq > W` never becomes a suspect: it
-  is erased in step 3.
-- Otherwise the header claims a page that was synced before the commit,
-  and a crash cannot tear such a page. A crash can still leave this header
-  above a newer, torn body in two cases:
-  - A write into a new page number whose header sector did not land. The
-    header is zero, and no real page has `write_seq` 0. `open` releases the
-    page.
-  - A write into a reused page number whose header sector still holds an
-    older, superseded page of some leaf. That leaf has a candidate with a
-    `write_seq` at or above the claim, because the checkpoint frees a
-    superseded page only after a commit covers its replacement, and the
-    erase rule zeroes pages above `W` before `open` releases them for
-    reuse. `open` releases the page.
-- Any other suspect is damage to a committed page, and `open` fails with
-  `CorruptPage { page_number, reason: "checksum mismatch" }`.
-
-### Header atomicity
-
-The design assumes that the 32-byte header lies in the first device sector
-of a page and lands atomically: whole or not at all. The crash model tears
-at 64-byte sectors, so its header always lands whole or not at all. The
-code does not check the assumption. On a device that can tear inside the
-first 32 bytes, `open` can misclassify a torn page: for example, it can see
-a new `write_seq` with an old leaf stamp.
-
-### Known limit: the header of a failed page is trusted
-
-Classification reads `write_seq` and `leaf` from a page whose checksum
-failed, and step 3 reads `write_seq` before any check. If corruption
-changes a committed page's header to claim `write_seq > W`, `open` erases
-that page. Open then fails the tiling check, unless an older superseded
-copy of the leaf survives in a freed page. In that case the leaf silently
-rolls back to that copy. The same happens if corruption changes the
-claimed `write_seq` or `leaf` so that a surviving page outranks the
-damaged one. Detecting this needs a second, independent record of each
-committed page, such as a persisted page map or fence list.
+The write-sequence counter restarts at `W`. An unreachable page can carry a
+higher sequence, but nothing reads it, so a reused sequence is harmless.
 
 ## Logs and sequenced writes
 
@@ -1436,109 +1328,70 @@ both.
 
 ## Snapshots
 
-```rust
-pub fn write_snapshot(&self, out: &mut dyn Write) -> Result<State, TreeError> {
-    let _pin = self.leaves.pin_frees(); // under the `superseded` mutex
-    let store = self.leaves.store();
-    let state = store.state(); // read once
-    let selection = select(store, &self.config, state.write_seq)?; // no side effects
-    let chosen: BTreeMap<_, _> = /* chosen pages by leaf index */;
-    tile(/* the chosen bounds */)?; // the output must open
-    store.superblock().encode(&state, &mut block)?;
-    out.write_all(&block)?; // copy 0
-    out.write_all(&block)?; // copy 1
-    for chosen in chosen.values() {
-        store.read(chosen.page_number, &mut page)?;
-        out.write_all(&page)?; // dense: snapshot page i
-    }
-    out.flush()?;
-    Ok(state)
-}
-```
+`Tree::write_snapshot(out)` writes a consistent copy of the committed image to
+any `std::io::Write` while writers and checkpoints keep running, and returns
+the `State` that the copy holds. A follower installs it by opening it
+(plan 0022).
 
-`Tree::write_snapshot` writes a consistent copy of the committed image to
-any `std::io::Write`, while writers and checkpoints keep running, and
-returns the committed `State` that the copy holds. A follower installs it
-by opening it (plan 0022).
+```mermaid
+sequenceDiagram
+    participant W as write_snapshot
+    participant M as superseded mutex
+    participant S as store
+    W->>M: pins + 1
+    W->>S: read the committed State, once
+    W->>S: load both node tables
+    W->>W: renumber the live pages densely
+    W->>S: copy each live leaf and inner-node page to out
+    W->>M: pins - 1
+```
 
 ### Format
 
-The output is a store file:
+The output is a store file that `FileStore::open` and `Tree::open` read:
 
-- The 8 KiB superblock area: the same 4096-byte copy twice, encoded by
-  `Superblock::encode` from the tree's configuration and `state`. Both
-  copies carry `state.checkpoint_id`, so selection takes copy 0 on the
-  tie, as for a new store.
-- Then the committed page of each leaf, in leaf-ID order, at dense page
-  numbers `0..k`. Holes take no page.
+| Part | Contents |
+| --- | --- |
+| Superblock area | the same copy twice, with the new table roots |
+| Pages `0..L` | live leaf pages in leaf-ID order; holes take no page |
+| Next `I` pages | inner-node pages in `InnerId` order |
+| Last pages | a new `LeafTable`, then a new `InnerTable` |
 
-`FileStore::open` and `Tree::open` read the file. The opened tree's
-`committed()` is the returned state, and its `applied_seq` says where a log
-resumes: at `N + 1`. Pages are copied verbatim, so their leaf stamps,
-write sequences, and CRCs ([plan 0017](../plans/0017-bf-tree-store-format.md))
-stay valid, and open verifies them as it verifies any store. Every page's
-`write_seq` is at or below the copied `W`, so open keeps every page. Only
-page numbers change, and open rebuilds the leaf-to-page table from the
-stamps.
+Leaf and inner-node pages are copied verbatim, so their stamps and checksums
+stay valid. Only page numbers change, and only the tables hold page numbers.
+A log resumes at the returned `applied_seq + 1`.
 
-### The state is read once
-
-Selection and the output superblock must use the same `State`. If they
-read it separately, a commit in between could pair them wrongly:
-
-- A superblock with `W_old` and pages selected under `W_new > W_old`:
-  opening the snapshot would treat those pages as written after the
-  checkpoint and erase them, so leaves would go missing.
-- A superblock with the newer `N` and pages selected under the older `W`:
-  the superblock would claim an `N` that the pages do not reflect, and
-  replay from `N + 1` would skip entries.
+The state is read once. A superblock from one commit with tables from another
+could claim an `N` that the pages do not reflect, and replay from `N + 1`
+would skip entries.
 
 ### The free pin
 
-`pin_frees` increments the pin count under the `superseded` mutex, and the
-returned `FreePin` decrements it when it drops. While any pin is held,
-`take_superseded_through` drains nothing, so the free step keeps every
-covered entry for a later commit. The pin is taken before `state()` is
-read:
+A pin blocks **every** page free: leaf, inner-node, and table pages. While any
+pin is held, `take_superseded_through` drains nothing. The pin is taken before
+`state()` is read:
 
-- A free step that drained before the pin was taken ran after its commit,
-  so `state()` already reflects that commit, and that commit references
-  none of the pages it frees.
+- A free step that drained before the pin ran after its commit, so `state()`
+  already reflects that commit, which reaches none of the pages it frees.
 - A free step that drains after the pin sees it and frees nothing.
 
-The committed pages of `state` are therefore never freed, and so never
-reused by a writer, during the copy. Without the pin, a commit can free a
-committed page during the scan and a writer can reuse it; the snapshot
-then fails to tile. A pin defers frees and therefore grows the file while
-it is held, by the pages that writers replace.
-
-### Concurrent writers and checkpoints
-
-Writers write only fresh pages: new pages, or pages freed before the pin.
-None of them is in the committed image of `state`. A read that races a
-write into such a page sees a page whose `write_seq` is above `W`, which
-selection ignores, or a page whose header still names an older,
-superseded page of some leaf, which the suspect rule releases
-([Suspect pages](#suspect-pages)). `select` reads `page_count()` once, so
-pages allocated during the scan are not read. A checkpoint that commits
-during the copy changes neither `state` nor the chosen pages.
-
-### Selection without side effects
-
-`select` reports the pages to free and erase and changes nothing, so
-`write_snapshot` can run it on a live store. Erasing and releasing pages
-remain `open`'s job. A snapshot of a damaged store fails with the same
-`CorruptPage` or `InconsistentLeaves` error that `open` would return.
+The pages of `state` are therefore never freed, and so never reused, during
+the copy. Checkpoints still commit, and the file grows by the pages that
+writers replace. Ending the snapshot frees nothing by itself: the next
+checkpoint that finds no pin frees the backlog.
 
 ### Errors and cost
 
 - An error from `out` is `TreeError::SnapshotOutput { kind, code }`,
-  distinct from store errors for the same reason as `LogError`. Store
-  errors during the scan or the copy remain `TreeError::Store`.
+  distinct from store errors for the same reason as `LogError`.
 - `write_snapshot` calls `out.flush()`, not a sync. Making a snapshot file
   durable is the caller's job.
-- The cost is one read of every store page (selection), then one more read
-  of each chosen page. Memory is proportional to the leaf count.
+- The cost is one read of each table page and each live page. Memory follows
+  the number of leaf and inner-node IDs.
+- Every leaf and inner node is checked before it is copied, and a damaged one
+  fails the snapshot with `CorruptLeaf` or `CorruptPage`. A follower checks a
+  leaf only when it reads it, and a transfer checksum covers the bytes as sent,
+  so an unchecked copy could spread local damage to every replica.
 
 ## Guarantees and their tests
 
@@ -1563,8 +1416,9 @@ Test paths are relative to each crate's `src/`. Tree tests are in
 | `Tree::create` requires an empty store with the default state | `bf-tree` `tests/store.rs`: `create_checks_the_store_against_the_configuration`, `create_rejects_a_store_with_a_committed_state` |
 | A reopened `FileStore` tree rebuilds the same page table; every stored page is stamped with its leaf, sealed, and overlays nothing; the tree equals its oracle and passes `check_invariants` | `tests/store.rs`: `reopen_rebuilds_the_page_table_from_the_stamps` (600 keys) |
 | Leaf IDs stop at the 32-bit limit with `TooManyLeaves`, and nothing grows | `tests/store.rs`: `leaf_ids_stop_at_the_32_bit_stamp_limit` |
-| A flipped byte fails the load with `CorruptLeaf` ("checksum mismatch") and the open with `CorruptPage`; a page naming another leaf fails the load; a page with no leaf or a huge ID fails the open; holes stay unused; zero pages are reused after open | `tests/damage.rs` on both backends: `a_flipped_byte_fails_the_load_and_the_open`, `a_page_naming_another_leaf_fails_the_load`, `a_stored_page_without_a_leaf_or_with_a_huge_leaf_id_fails_the_open`, `holes_stay_unused_and_zero_pages_are_reused_after_open`, `a_hole_below_the_largest_leaf_stays_freed_after_open` |
-| Gapped (every copy of a leaf zeroed), duplicated, torn committed, resealed-but-invalid, and unfenced pages are rejected with errors, not panics | `tests/open.rs`: `open_rejects_damaged_leaf_sets_with_errors_not_panics` |
+| A flipped byte fails the load and `verify_leaves` with `CorruptLeaf` ("checksum mismatch"); a page naming another leaf, no leaf, or a huge ID fails with "names another leaf"; holes stay unused; zero pages are reused after open | `tests/damage.rs`: `a_flipped_byte_fails_the_load_and_verify_leaves`, `a_page_naming_another_leaf_fails_the_load`, `a_stored_page_without_a_leaf_or_with_a_huge_leaf_id_fails_verify_leaves`, `holes_stay_unused_and_zero_pages_are_reused_after_open`, `a_hole_below_the_largest_leaf_stays_freed_after_open` |
+| Open rejects a damaged `LeafTable`, `InnerTable`, or inner node, an invalid configuration, and a store with no commit | `tests/open.rs`: `open_rejects_corrupt_tables_and_inner_nodes_and_verify_leaves_catches_leaf_damage`, `open_rejects_invalid_superblock_and_uncommitted_store`; `bf-tree-node-table` `tests/mod.rs`: `load_rejects_corrupt_crc_magic_and_cycles` |
+| A node table grows through three levels, rewrites only dirty chunks and their directories, and changes nothing if a flush is dropped | `bf-tree-node-table` `tests/mod.rs`: `grows_through_levels_0_1_and_2_on_64_byte_pages`, `incremental_update_reads_and_rewrites_only_dirty_chunk_and_supports_rollback` |
 
 ### Shadow paging, checkpoints, and recovery (plan 0018)
 
@@ -1574,11 +1428,15 @@ Test paths are relative to each crate's `src/`. Tree tests are in
 | A replaced page waits for a commit; nothing is overwritten | `tests/shadow.rs`: `supersessions_wait_for_a_flush` |
 | Both halves of a split share one write sequence | `tests/shadow.rs`: `split_halves_share_one_write_sequence` |
 | After checkpoints and a reopen, each leaf has one page and the counter continues above every page | `tests/shadow.rs`: `after_flush_and_reopen_each_leaf_has_one_page_and_sequences_continue` (`FileStore`) |
-| Open keeps the newest copy of a leaf and releases older ones | `tests/shadow.rs`: `open_keeps_the_newest_copy_of_a_leaf_and_releases_older_ones` |
+| Open uses the committed copy of a leaf and frees the others | `tests/shadow.rs`: `open_keeps_the_newest_copy_of_a_leaf_and_releases_older_ones` |
+| Open reads no leaf page, and a checkpoint without splits writes no inner node | `tests/open.rs`: `open_reads_zero_leaf_pages_and_non_splitting_checkpoint_writes_zero_inner_nodes` |
+| Splits between a cut and its commit, or before an aborted commit, reach the next commit | `tests/checkpoint.rs`: `splits_during_or_before_a_failed_checkpoint_reach_the_next_commit`; `tests/frames.rs`: `dirty_tracking_follows_published_versions`; `spec/Checkpoint.tla`: `DirtyNotLost` |
+| Rewriting one leaf many times records its table chunk once | `tests/shadow.rs`: `rewriting_a_leaf_records_its_table_chunk_once` |
+| The committed cut never holds half a split, and no pinned page is freed | `spec/Checkpoint.tla`: `CommittedCutConsistent`, `PinnedPagesPreserved` |
 | File growth: `n` write-throughs of a leaf hold `n + 1` pages until a checkpoint, and then the `n` replaced pages are reused | `tests/shadow.rs`: `a_leaf_written_through_n_times_holds_n_plus_one_pages_until_a_checkpoint` |
 | Create commits an empty tree (checkpoint 1, `write_seq` 1) that reopens empty | `tests/checkpoint.rs`: `create_commits_an_empty_tree` |
 | A checkpoint commits `W` | `tests/checkpoint.rs`: `flush_commits_the_write_watermark` |
-| A page written after the commit is ignored and zeroed on open | `tests/checkpoint.rs`: `a_page_written_after_the_commit_is_erased_on_open` |
+| A page written after the commit is ignored and freed on open | `tests/checkpoint.rs`: `a_page_written_after_the_commit_is_reclaimed_on_open` |
 | A crash between the commit and the free step reopens cleanly, and the superseded pages are reused | `tests/checkpoint.rs`: `a_crash_between_commit_and_free_reopens_cleanly` |
 | A write-through in flight holds back the commit | `tests/checkpoint.rs`: `a_write_through_in_flight_holds_back_the_commit` |
 | A failed commit keeps the previous state; later checkpoints return `CheckpointFailed`, writes return `StoreFailed`, reads continue, and a reopen clears the flag | `tests/checkpoint.rs`: `a_failed_commit_keeps_the_previous_state_and_fails_later_checkpoints` |
@@ -1587,7 +1445,7 @@ Test paths are relative to each crate's `src/`. Tree tests are in
 | A checkpoint records every write that returned before it, and sequences continue from `N` after a reopen | `tests/checkpoint.rs`: `a_checkpoint_records_every_write_that_returned_before_it` |
 | Concurrent checkpoints beside writers commit consecutive ids, and each returned `N` covers the writes before its call | `tests/checkpoint.rs`: `concurrent_checkpoints_commit_consecutive_ids_beside_writers` (3 checkpoint threads, 2 writers, 60 checkpoints, 1600 writes) |
 | Every tear of a late write, over a fresh page and over a reused page, reopens at the commit | `tests/torn.rs`: `every_tear_of_a_late_write_reopens_at_the_commit` (all 16 subsets of four 64-byte sectors) |
-| Damage to a committed page is `CorruptPage`; a sealed page that fails validation is `CorruptPage` | `tests/torn.rs`: `damage_to_a_committed_page_is_reported`, `a_sealed_page_that_fails_validation_is_reported` |
+| Damage to a committed leaf page is `CorruptLeaf`, also when its checksum is valid | `tests/torn.rs`: `damage_to_a_committed_page_is_reported`, `a_sealed_page_that_fails_validation_is_reported` |
 | After any crash that the fault store injects, including deaths during operations and during open, and commit faults before and after the superblock copy lands, `open` succeeds at the last durable commit, `applied_seq` equals its `N`, the tree equals the oracle at `N`, and replay of all, some, or none of the lost operations matches the oracle, across many generations on the same disk | `tests/crash.rs`: `crashes_recover_the_committed_state_with_a_tiny_buffer`, `crashes_recover_the_committed_state_with_a_large_buffer` |
 | With checkpoints beside writers, after a crash each key holds the oracle's value at some sequence in `[N, last]`, and replay above `N` in sequence order gives the full oracle | `tests/crash.rs`: `crashes_with_checkpoints_beside_writers_recover_after_replay` |
 
@@ -1596,11 +1454,7 @@ The fault store (`FaultStore` in `tests/crash.rs`, now `SimStore` in
 and the writes since the last sync. A crash loses, lands, or tears each
 later write at 64-byte sectors. The store can fail a commit before or after
 its superblock copy lands, and it can fail every call after the `k`-th,
-which covers deaths in a pass, in a split, and in the erase on open. Two
-mutations of the code made the model fail on its first seeds: keeping pages
-above `W` on open, and committing an applied watermark three above the one
-the checkpoint covered. Plan 0018 records the seeds, rounds, and repeated
-runs.
+which covers deaths in a pass, in a split, and during open.
 
 The model, concurrent, contention, and buffered suites run every write
 through shadow paging and every `flush` call site as `checkpoint`.
@@ -1625,6 +1479,7 @@ through shadow paging and every `flush` call site as `checkpoint`.
 | A quiet snapshot is dense, excludes uncommitted writes, and opens at the committed state | `tests/snapshot.rs`: `a_quiet_snapshot_equals_the_committed_tree` |
 | A snapshot taken during a write storm with a checkpoint thread opens at the returned state, passes `check_invariants`, and equals the leader after replay above its `N` | `tests/snapshot.rs`: `a_snapshot_during_a_write_storm_is_a_consistent_replica` (3 writers, 5 snapshots) |
 | A pin defers frees until a commit after the pin ends | `tests/snapshot.rs`: `a_pin_defers_frees_until_a_commit_after_it_ends` |
+| A snapshot of a store with a damaged leaf or inner node fails | `tests/snapshot.rs`: `a_snapshot_of_a_damaged_store_fails` |
 | A failing output returns `SnapshotOutput` | `tests/snapshot.rs`: `a_failing_output_reports_snapshot_output` |
 | With a log that loses unsynced records, after any injected crash, open plus replay of the durable log equals the state of the durable log: no batch is partial, no committed effect lacks a durable record, and `N` never passes the durable log | `tests/logged.rs`: `recovery_with_a_lossy_log_replays_to_the_durable_state` (1 KiB buffer), `recovery_with_a_lossy_log_and_a_large_buffer` (64 KiB buffer, full pages) |
 | A follower that opens a snapshot file through `FileStore` and applies the log above its `N` equals the leader | `tests/logged.rs`: `a_follower_catches_up_from_a_snapshot_and_the_log` |
@@ -1641,7 +1496,7 @@ free pin (the storm snapshot test), and checkpointing without the hook (the
 lossy-log model, at once). Plan 0019 records the seeds, rounds, and
 repeated runs.
 
-### Direct I/O and batched reads (plan 0023)
+### Direct I/O (plan 0023)
 
 The Linux parts run only where the file system takes `O_DIRECT`; elsewhere
 they report a skip.
@@ -1654,7 +1509,6 @@ they report a skip.
 | A direct store allocates, frees, writes, commits, and reopens in both modes with the same bytes | `tests/direct.rs`: `a_direct_store_behaves_like_a_cached_one` (Linux) |
 | A run reads the same bytes as single pages; runs past the page count and ragged buffers are rejected | `tests/contract.rs`: `a_run_reads_the_same_bytes_as_single_pages` |
 | A tree over a direct store (20,000 writes with checkpoints and an uncommitted tail) reopens at its commit in both modes | `bf-tree` `tests/open.rs`: `a_tree_over_a_direct_store_reopens_at_its_commit` (Linux) |
-| The open scan selects the same pages with runs of 1, 7, and 64 pages | `tests/open.rs`: `the_open_scan_selects_the_same_pages_with_any_run_length` |
 
 The crash model uses an in-memory fault store, so it cannot run over a
 file store in either mode. The direct-store reopen test above replaces it
@@ -1663,7 +1517,7 @@ for `Io::Direct`.
 ## Not yet guaranteed
 
 - **Writes after the last commit are lost on a crash or a close.** `open`
-  selects the committed image and erases every later page, so merged and
+  loads the committed image and frees every later page, so merged and
   evicted writes after the last checkpoint are lost too, not only buffered
   ones. The tree persists no log; a caller's log, replayed through `apply`
   from `N + 1`, restores them. The engine's write-ahead log is
@@ -1688,22 +1542,21 @@ for `Io::Direct`.
   replace during the copy.
 - **A snapshot is not synced.** `write_snapshot` flushes its output but
   does not sync it.
-- **Header corruption can roll a leaf back silently.** See
-  [Known limit](#known-limit-the-header-of-a-failed-page-is-trusted).
-- **Header atomicity is assumed, not checked.** See
-  [Header atomicity](#header-atomicity).
+- **Open does not detect leaf damage.** A damaged leaf is reported when it is
+  read, or by `Tree::verify_leaves`. Nothing runs that check periodically.
 - **A failed commit is indeterminate on disk.** If the copy write or its
   sync fails, `state()` keeps the previous state, but the target copy can
   hold the new state, the old bytes, or a torn copy. The other copy still
   holds the previous commit. The tree then sets the store-failed flag, so
   this process never commits again.
 - **A failed free after a commit is not retried.** The checkpoint returns
-  the error, and the pages stay allocated until the next `open` releases
-  them.
+  the error, and the pages stay allocated until the next `open` frees them.
 - **The file never shrinks.** Between checkpoints, a leaf written through
   `n` times holds `n + 1` pages. Only checkpoint frequency bounds growth.
-- **Open reads every page.** Open is `O(pages)`, in runs of 64 pages. A
-  persisted fence list for faster open is deferred.
+- **Open loads every inner node**, one read at a time. Loading them on demand
+  is deferred; the format allows it.
+- **A checkpoint visits every leaf ID.** Its pass locks each live leaf in
+  turn to find buffered records, even if few leaves changed.
 - **Direct I/O is Linux only.** `Io::Direct` needs Linux and 4096-byte
   pages. Its benefit for data larger than memory is not yet measured
   ([Direct I/O](#direct-io)).
@@ -1742,17 +1595,13 @@ rejected (plan 0017, resolved question 2).
   `Entry` and `Log` types would not change.
 - **Plan 0023 (direct I/O and measurements)** added `Io` to `FileStore`
   and `PageStore::read_run`, without a change to the format or to the
-  existing trait methods, and measured checkpoint and open costs
+  existing trait methods, and measured checkpoint costs
   ([Direct I/O](#direct-io)). `Io` gains variants only if a new safe
-  mechanism appears, for example a safe `io_uring` wrapper.
-  `read_run` can also serve a future persisted leaf selection.
-- **Leaf reclamation (deferred)** must erase, or otherwise fence, every
-  stored page of a reclaimed leaf before it commits. Freed pages keep old
-  copies, and selection would otherwise bring the leaf back.
-- **A persisted fence list (deferred)** would make open proportional to
-  leaves rather than pages. It could live in extra pages that the
-  superblock names, which needs a new superblock version. Selection by
-  header stays as the repair path.
+  mechanism appears, for example a safe `io_uring` wrapper. Only tests call
+  `read_run` now; it could batch the inner-node reads at open.
+- **Leaf reclamation (deferred)** empties the leaf's `LeafTable` slot and
+  removes its separator in one cut. Old copies in freed pages are harmless,
+  because no table names them.
 
 ## References
 
@@ -1764,8 +1613,8 @@ rejected (plan 0017, resolved question 2).
 - [Plan 0019](../plans/0019-bf-tree-apply.md): the log contract, the
   sequence rules, the pre-commit hook, snapshots, its verification
   outcomes, and its discoveries.
-- [Plan 0023](../plans/0023-bf-tree-io-perf.md): direct I/O, batched open
-  reads, and the measurements.
+- [Plan 0023](../plans/0023-bf-tree-io-perf.md): direct I/O and the
+  measurements.
 - Linux `open(2)`, section "O_DIRECT": the alignment rules, and the absence
   of a durability guarantee without `fsync`.
 - [BF-Tree paper](../references.md#bf-tree-paper), §3.3 (base pages and the
