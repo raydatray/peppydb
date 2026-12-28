@@ -214,6 +214,7 @@ version = "0.1.0"
 dependencies = [
  "bf-tree-node-id",
  "bf-tree-page",
+ "crc32c",
  "thiserror",
  "zerocopy",
 ]

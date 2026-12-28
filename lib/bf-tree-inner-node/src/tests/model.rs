@@ -3,7 +3,7 @@
 
 use super::*;
 
-const HEADER: usize = 16;
+const HEADER: usize = 24;
 
 fn entry_bytes(key: &[u8]) -> usize {
     8 + key.len().saturating_sub(4) + 8
@@ -367,16 +367,19 @@ fn separators_fill_a_4096_byte_node_exactly() {
     let mut storage = [0; 4096];
     let node = InnerNode::init(&mut storage, leaf(0)).unwrap();
     let mut model = Model::new(4096, leaf(0));
-    // 255 short separators use 255 * 16 = 4080 bytes.
-    for raw in 0..255u8 {
+    // 253 short separators (253 * 16 = 4048) + one 12-byte separator (24) = 4072 bytes.
+    for raw in 0..253u8 {
         let key = [1, raw];
         node.try_insert(&key, leaf(u64::from(raw) + 1)).unwrap();
         model.insert(&key, leaf(u64::from(raw) + 1)).unwrap();
     }
+    let last = [2u8; 12];
+    node.try_insert(&last, leaf(254)).unwrap();
+    model.insert(&last, leaf(254)).unwrap();
     compare(node, &model);
     assert_eq!(node.free_bytes(), 0);
     assert_eq!(
-        node.try_insert(b"\x02", leaf(999)),
+        node.try_insert(b"\x03", leaf(999)),
         Err(InnerError::NodeFull)
     );
 }

@@ -21,7 +21,7 @@ fn tiling(n: u32) -> Vec<LeafBounds> {
     let key = |i: u32| i.to_be_bytes().to_vec();
     let mut leaves: Vec<_> = (0..n)
         .map(|i| LeafBounds {
-            id: leaf(u64::from((i * 7 + 3) % n)),
+            id: leaf(u64::from((i * 17 + 3) % n)),
             lower: (i > 0).then(|| key(i)),
             upper: (i + 1 < n).then(|| key(i + 1)),
         })
@@ -152,9 +152,9 @@ fn single_leaf_builds_a_leaf_root() {
 
 #[test]
 fn builds_one_two_and_three_inner_levels() {
-    // 64-byte nodes hold (64 - 16) / 16 = 3 four-byte separators, so four
-    // children: heights step at 4, 16, and 64 leaves.
-    let cases = [(2, 2), (4, 2), (5, 3), (16, 3), (17, 4), (64, 4), (65, 5)];
+    // 64-byte nodes hold (64 - 24) / 16 = 2 four-byte separators, so three
+    // children: heights step at 3, 9, and 27 leaves.
+    let cases = [(2, 2), (3, 2), (4, 3), (9, 3), (10, 4), (27, 4), (28, 5)];
     for (n, expected_height) in cases {
         let tree = built(n, 64);
         assert_eq!(tree.height(), expected_height, "{n} leaves");

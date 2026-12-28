@@ -3,13 +3,13 @@
 
 use std::ops::Range;
 
-use zerocopy::little_endian::{U16, U64};
+use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use bf_tree_node_id::{ChildRef, InnerId, LeafId};
 use bf_tree_page::KeyRef;
 
-pub const HEADER_BYTES: usize = 16;
+pub const HEADER_BYTES: usize = 24;
 
 pub(super) const MIN_CAPACITY: usize = 64;
 pub(super) const MAX_CAPACITY: usize = 4096;
@@ -18,6 +18,8 @@ pub(super) const SLOT_BYTES: usize = 8;
 pub(super) const INLINE_KEY_BYTES: usize = 4;
 pub(super) const CHILD_BYTES: usize = 8;
 pub(super) const MAX_SLOTS: usize = (MAX_CAPACITY - HEADER_BYTES) / (SLOT_BYTES + CHILD_BYTES);
+pub(super) const NO_INNER_ID: u32 = u32::MAX;
+const CRC_RANGE: Range<usize> = 20..24;
 
 pub(super) const LEAF_CHILDREN: u16 = 0;
 pub(super) const INNER_CHILDREN: u16 = 1;
@@ -38,6 +40,10 @@ pub(super) struct Header {
     /// `LEAF_CHILDREN` or `INNER_CHILDREN`, shared by every child.
     pub(super) children_kind: U16,
     pub(super) first_child: U64,
+    /// Owning `InnerId` stamped on disk (`u32::MAX` = none).
+    pub(super) inner_id: U32,
+    /// CRC32C of the whole node with bytes `20..24` taken as zero (`0` in RAM).
+    pub(super) crc: U32,
 }
 
 const _: () = assert!(size_of::<Header>() == HEADER_BYTES);
@@ -115,6 +121,13 @@ pub(super) fn encode_kind(child: ChildRef) -> u16 {
 
 pub(super) fn is_valid_raw_child(raw: u64) -> bool {
     LeafId::new(raw).is_some()
+}
+
+pub(super) fn compute_checksum(bytes: &[u8]) -> u32 {
+    let crc = crc32c::crc32c(&bytes[..CRC_RANGE.start]);
+    let crc = crc32c::crc32c_append(crc, &[0; 4]);
+
+    crc32c::crc32c_append(crc, &bytes[CRC_RANGE.end..])
 }
 
 /// Decode a stored child. Any nonzero kind decodes as inner, and the reserved

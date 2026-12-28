@@ -201,9 +201,9 @@ fn maximum_records_split_at_every_level() {
     let configs = [
         config(128, 64, 2, 22),
         config(128, 64, 8, 0),
-        config(256, 64, 12, 44),
+        config(256, 128, 12, 44),
         config(4096, 4096, 64, 1816),
-        config(4096, 128, 44, 1868),
+        config(4096, 128, 40, 1888),
     ];
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     let mut next = move |bound: u64| {

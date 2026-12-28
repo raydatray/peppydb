@@ -33,15 +33,15 @@ use std::ops::Range;
 use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use bf_tree_node_id::ChildRef;
+use bf_tree_node_id::{ChildRef, InnerId};
 use bf_tree_page::KeyRef;
 
 mod layout;
 
 use layout::{
     CAPACITY_STEP, CHILD_BYTES, Header, INLINE_KEY_BYTES, INNER_CHILDREN, LEAF_CHILDREN,
-    MAX_CAPACITY, MAX_SLOTS, MIN_CAPACITY, SLOT_BYTES, Slot, decode_child, encode_kind,
-    inline_word, is_valid_raw_child, stored_parts, tail_len,
+    MAX_CAPACITY, MAX_SLOTS, MIN_CAPACITY, NO_INNER_ID, SLOT_BYTES, Slot, compute_checksum,
+    decode_child, encode_kind, inline_word, is_valid_raw_child, stored_parts, tail_len,
 };
 pub use layout::{HEADER_BYTES, entry_size};
 
@@ -64,6 +64,8 @@ pub enum InnerError {
     NodeFull,
     #[error("entries cannot form two nodes that fit and each keep a separator")]
     CannotSplit,
+    #[error("inner node ID exceeds the 32-bit storage header")]
+    InnerIdTooLarge,
     #[error("inner node bytes fail structural validation")]
     CorruptNode,
 }
@@ -110,8 +112,21 @@ impl InnerNode {
             .set((capacity - HEADER_BYTES) as u16);
         node.header.children_kind.set(encode_kind(first));
         node.header.first_child.set(first.raw());
+        node.header.inner_id.set(NO_INNER_ID);
+        node.header.crc.set(0);
 
         Ok(node)
+    }
+
+    /// Verify the stored CRC32C checksum over `bytes` (with bytes `20..24`
+    /// taken as zero). Returns `false` if `bytes` is shorter than the header
+    /// or the stored checksum does not match.
+    pub fn verify_checksum(bytes: &[u8]) -> bool {
+        let Some((header, _)) = Header::ref_from_prefix(bytes).ok() else {
+            return false;
+        };
+
+        header.crc.get() == compute_checksum(bytes)
     }
 
     /// Validate untrusted bytes and view them as an [`InnerNode`].
@@ -241,6 +256,13 @@ impl InnerNode {
 
     pub fn capacity(&self) -> usize {
         usize::from(self.header.capacity.get())
+    }
+
+    /// The owning inner-node ID stamped by [`InnerNode::seal`], if any.
+    pub fn inner_id(&self) -> Option<InnerId> {
+        let raw = self.header.inner_id.get();
+
+        (raw != NO_INNER_ID).then(|| InnerId::new(u64::from(raw)).expect("u32 is not reserved"))
     }
 
     pub fn first_child(&self) -> ChildRef {
@@ -378,6 +400,25 @@ impl InnerNode {
         self.as_mut_bytes().copy_from_slice(&left_image[..capacity]);
 
         Ok(separator)
+    }
+
+    /// Stamp `id` into the header and store the node's CRC32C checksum.
+    ///
+    /// Call only when serializing a dirty node to disk; in-memory operations
+    /// leave `crc` zeroed. Rejects IDs beyond `u32::MAX - 1` without mutating
+    /// the node.
+    pub fn seal(&mut self, id: InnerId) -> Result<(), InnerError> {
+        let raw = u32::try_from(id.raw())
+            .ok()
+            .filter(|&raw| raw != NO_INNER_ID)
+            .ok_or(InnerError::InnerIdTooLarge)?;
+
+        self.header.inner_id.set(raw);
+
+        let crc = compute_checksum(self.as_bytes());
+        self.header.crc.set(crc);
+
+        Ok(())
     }
 
     fn free_bytes(&self) -> usize {
