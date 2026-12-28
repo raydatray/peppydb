@@ -11,6 +11,7 @@ fn state(id: u64) -> State {
         checkpoint_id: id,
         applied_seq: id * 10,
         write_seq: id * 10,
+        ..State::default()
     }
 }
 

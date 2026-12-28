@@ -539,6 +539,7 @@ impl Tree {
             checkpoint_id: current.checkpoint_id + 1,
             applied_seq: applied,
             write_seq: written,
+            ..current
         };
         self.durable(|| Ok(self.leaves.store().commit(&next)?))?;
         // The committed image names no page a covered write replaced.

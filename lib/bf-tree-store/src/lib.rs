@@ -20,7 +20,12 @@
 //!     max_key_len: 8,
 //!     max_value_len: 16,
 //! };
-//! let state = State { checkpoint_id: 1, applied_seq: 4, write_seq: 4 };
+//! let state = State {
+//!     checkpoint_id: 1,
+//!     applied_seq: 4,
+//!     write_seq: 4,
+//!     ..State::default()
+//! };
 //! let mut copy = vec![0; SUPERBLOCK_BYTES];
 //! superblock.encode(&state, &mut copy).unwrap();
 //! assert_eq!(Superblock::decode(&copy).unwrap(), (superblock, state));

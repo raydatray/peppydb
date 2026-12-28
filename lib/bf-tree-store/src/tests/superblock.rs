@@ -6,6 +6,9 @@ fn state(checkpoint_id: u64) -> State {
         checkpoint_id,
         applied_seq: checkpoint_id * 10,
         write_seq: checkpoint_id * 100,
+        root: checkpoint_id + 1,
+        inner_table_root: (checkpoint_id > 1).then(|| PageNumber::new(checkpoint_id * 2).unwrap()),
+        leaf_table_root: PageNumber::new(checkpoint_id * 2 + 1),
     }
 }
 
@@ -20,7 +23,7 @@ fn copies_round_trip_with_their_state() {
     for page_size in [64, 256, 4096] {
         let superblock = Superblock {
             page_size,
-            inner_capacity: 4096,
+            inner_capacity: page_size,
             max_key_len: 64,
             max_value_len: 1024,
         };
@@ -101,6 +104,14 @@ fn encode_needs_room_and_a_valid_configuration() {
     };
     assert!(matches!(
         huge.validate(),
+        Err(StoreError::InvalidSuperblock(_))
+    ));
+    let wide_inner = Superblock {
+        inner_capacity: 256,
+        ..superblock(128)
+    };
+    assert!(matches!(
+        wide_inner.validate(),
         Err(StoreError::InvalidSuperblock(_))
     ));
 }

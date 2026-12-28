@@ -161,14 +161,15 @@ fn builds_one_two_and_three_inner_levels() {
         assert_eq!(tree.check_invariants(), Ok(()), "{n} leaves");
     }
 
-    let tree = built(1000, 4096);
-    assert_eq!(tree.height(), 3);
+    // 256-byte nodes hold 14 separators: 1000, 67, 5, and 1 nodes per level.
+    let tree = built(1000, 256);
+    assert_eq!(tree.height(), 4);
     assert_eq!(tree.check_invariants(), Ok(()));
 }
 
 #[test]
 fn routing_from_the_built_tree_matches_a_linear_fence_search() {
-    for (n, inner_capacity) in [(5, 64), (40, 64), (300, 128), (1000, 4096)] {
+    for (n, inner_capacity) in [(5, 64), (40, 64), (300, 128), (1000, 256)] {
         let tree = built(n, inner_capacity);
         let leaves = tile(tiling(n)).unwrap();
         let expected = |key: &[u8]| {
